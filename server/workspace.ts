@@ -134,7 +134,18 @@ export async function writeSidecarOperations(
       // Overwrite malformed sidecar
     }
   }
-  doc.pages[String(pageIndex)] = operations;
+  if (operations.length > 0) {
+    doc.pages[String(pageIndex)] = operations;
+  } else {
+    delete doc.pages[String(pageIndex)];
+  }
+  const hasAnyOps = Object.values(doc.pages).some((list) => Array.isArray(list) && list.length > 0);
+  if (!hasAnyOps) {
+    if (existsSync(scPath)) {
+      await unlink(scPath).catch(() => {});
+    }
+    return scPath;
+  }
   doc.updatedAt = new Date().toISOString();
   if (st) doc.savedMtimeMs = st.mtimeMs;
   await writeFile(scPath, JSON.stringify(doc, null, 2) + "\n", "utf8");

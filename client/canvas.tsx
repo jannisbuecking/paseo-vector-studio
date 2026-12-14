@@ -22,14 +22,17 @@ export interface FigureCanvasProps {
   displayWidth: number;
   displayHeight: number;
   showOutlines: boolean;
+  isTouch?: boolean;
   texts: readonly TextElement[];
   regions: readonly RegionCandidate[];
   operations: readonly EditOperation[];
+  renderedOperations: readonly EditOperation[];
   selections: readonly SelectionItem[];
   inlineEditTarget: { kind: "text" | "added"; id: string } | null;
   viewportNode?: unknown;
   previewPending: boolean;
   onDragActiveChange?: (active: boolean) => void;
+  onZoomFactor?: (factor: number) => void;
   onSelectItem: (item: SelectionItem, additive: boolean) => void;
   onStartInlineEdit: (target: { kind: "text" | "added"; id: string }) => void;
   onInlineTextChange: (target: { kind: "text" | "added"; id: string }, text: string) => void;
@@ -45,6 +48,12 @@ interface MarqueeState {
   startY: number;
   curX: number;
   curY: number;
+}
+
+interface ActiveDragState {
+  leadItem: SelectionItem;
+  dxPx: number;
+  dyPx: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -128,6 +137,7 @@ interface DraggableHitboxProps {
   backgroundColor: string;
   borderRadius: number;
   draggable: boolean;
+  isTouch: boolean;
   scaleX: number;
   scaleY: number;
   externalDragDx?: number;
@@ -153,6 +163,7 @@ function DraggableHitbox({
   backgroundColor,
   borderRadius,
   draggable,
+  isTouch,
   scaleX,
   scaleY,
   externalDragDx = 0,
@@ -169,8 +180,29 @@ function DraggableHitbox({
   const shiftDownRef = useRef(false);
   const lastTapAtRef = useRef(0);
 
-  const callbacksRef = useRef({ draggable, scaleX, scaleY, onTap, onDoubleTap, onDragStart, onDragProgress, onDragEnd });
-  callbacksRef.current = { draggable, scaleX, scaleY, onTap, onDoubleTap, onDragStart, onDragProgress, onDragEnd };
+  const tapThreshold = isTouch ? 6 : 3;
+  const callbacksRef = useRef({
+    draggable,
+    tapThreshold,
+    scaleX,
+    scaleY,
+    onTap,
+    onDoubleTap,
+    onDragStart,
+    onDragProgress,
+    onDragEnd,
+  });
+  callbacksRef.current = {
+    draggable,
+    tapThreshold,
+    scaleX,
+    scaleY,
+    onTap,
+    onDoubleTap,
+    onDragStart,
+    onDragProgress,
+    onDragEnd,
+  };
 
   const pan = useMemo(
     () =>
@@ -197,15 +229,16 @@ function DraggableHitbox({
           setSelfDrag(null);
           const {
             draggable: canDrag,
+            tapThreshold: thresh,
             scaleX: sx,
             scaleY: sy,
             onTap: tap,
             onDoubleTap: doubleTap,
             onDragEnd: end,
           } = callbacksRef.current;
-          if (!canDrag || (Math.abs(gs.dx) <= 3 && Math.abs(gs.dy) <= 3)) {
+          if (!canDrag || (Math.abs(gs.dx) <= thresh && Math.abs(gs.dy) <= thresh)) {
             const now = Date.now();
-            if (!shiftDownRef.current && doubleTap && now - lastTapAtRef.current < 360) {
+            if (!shiftDownRef.current && doubleTap && now - lastTapAtRef.current < 380) {
               lastTapAtRef.current = 0;
               doubleTap();
             } else {
@@ -229,7 +262,7 @@ function DraggableHitbox({
 
   const liveDx = selfDrag ? selfDrag.dx : externalDragDx;
   const liveDy = selfDrag ? selfDrag.dy : externalDragDy;
-  const isMoving = Math.abs(liveDx) > 3 || Math.abs(liveDy) > 3;
+  const isMoving = Math.abs(liveDx) > tapThreshold || Math.abs(liveDy) > tapThreshold;
   const liveBadge =
     selfDrag && isMoving
       ? `${liveDx / scaleX >= 0 ? "+" : ""}${(liveDx / scaleX).toFixed(1)}, ${liveDy / scaleY >= 0 ? "+" : ""}${(liveDy / scaleY).toFixed(1)} pt`
@@ -251,7 +284,7 @@ function DraggableHitbox({
         borderWidth: isMoving ? 2 : borderWidth,
         borderStyle: isMoving ? "solid" : borderStyle,
         borderColor,
-        backgroundColor: isMoving ? "rgba(37, 99, 235, 0.20)" : backgroundColor,
+        backgroundColor: isMoving ? "rgba(37, 99, 235, 0.14)" : backgroundColor,
         borderRadius,
         zIndex: isMoving ? 80 : zIndex,
       }}
@@ -278,6 +311,62 @@ function DraggableHitbox({
   );
 }
 
+/** Pixel-perfect GPU-clipped cutout from the current rendered PDF image that glides at 60 FPS during drag & pending updates. */
+function PixelCutout({
+  imageSource,
+  displayWidth,
+  displayHeight,
+  srcLeft,
+  srcTop,
+  srcWidth,
+  srcHeight,
+  dstLeft,
+  dstTop,
+  scale = 1,
+  zIndex = 16,
+}: {
+  imageSource: { uri: string };
+  displayWidth: number;
+  displayHeight: number;
+  srcLeft: number;
+  srcTop: number;
+  srcWidth: number;
+  srcHeight: number;
+  dstLeft: number;
+  dstTop: number;
+  scale?: number;
+  zIndex?: number;
+}) {
+  if (srcWidth < 1 || srcHeight < 1) return null;
+  return (
+    <View
+      pointerEvents="none"
+      style={{
+        position: "absolute",
+        left: dstLeft,
+        top: dstTop,
+        width: srcWidth,
+        height: srcHeight,
+        overflow: "hidden",
+        zIndex,
+        ...(Math.abs(scale - 1) > 0.005 ? { transform: [{ scale }] } : {}),
+      }}
+    >
+      <Image
+        source={imageSource}
+        resizeMode="stretch"
+        style={{
+          position: "absolute",
+          left: -srcLeft,
+          top: -srcTop,
+          width: displayWidth,
+          height: displayHeight,
+        }}
+      />
+    </View>
+  );
+}
+
 export function FigureCanvas({
   theme,
   imageUri,
@@ -286,14 +375,17 @@ export function FigureCanvas({
   displayWidth,
   displayHeight,
   showOutlines,
+  isTouch = Platform.OS !== "web",
   texts,
   regions,
   operations,
+  renderedOperations,
   selections,
   inlineEditTarget,
   viewportNode,
   previewPending,
   onDragActiveChange,
+  onZoomFactor,
   onSelectItem,
   onStartInlineEdit,
   onInlineTextChange,
@@ -308,7 +400,7 @@ export function FigureCanvas({
   const canvasNodeRef = useRef<View>(null);
   const hitboxDraggingRef = useRef(false);
   const [marquee, setMarquee] = useState<MarqueeState | null>(null);
-  const [groupDrag, setGroupDrag] = useState<{ dxPx: number; dyPx: number } | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
 
   const selectedKeys = useMemo(() => new Set(selections.map(selectionKey)), [selections]);
 
@@ -319,6 +411,14 @@ export function FigureCanvas({
     }
     return map;
   }, [operations]);
+
+  const renderedOpById = useMemo(() => {
+    const map = new Map<string, EditOperation>();
+    for (const op of renderedOperations) {
+      map.set(op.id, op);
+    }
+    return map;
+  }, [renderedOperations]);
 
   const addedOps = useMemo(
     () => operations.filter((op): op is Extract<EditOperation, { kind: "add_text" }> => op.kind === "add_text"),
@@ -366,6 +466,7 @@ export function FigureCanvas({
     onSelectItem,
     onClearSelection,
     onDragActiveChange,
+    onZoomFactor,
   });
   latestRef.current = {
     scaleX,
@@ -381,109 +482,120 @@ export function FigureCanvas({
     onSelectItem,
     onClearSelection,
     onDragActiveChange,
+    onZoomFactor,
   };
 
-  // Background canvas responder:
-  // - Drag on empty space: draws a Figma-style marquee rectangle to multi-select items
-  // - Double-click on empty space: adds a new text label right at that point and opens inline editing
-  // - Single-click: selects any plotted curve under cursor or clears selection
-  const canvasShiftRef = useRef(false);
+  const handleEmptyCanvasTap = (xPx: number, yPx: number, shiftKey: boolean) => {
+    const {
+      scaleX: sx,
+      scaleY: sy,
+      widthPt: wp,
+      heightPt: hp,
+      displayWidth: dw,
+      displayHeight: dh,
+      allRegions: regs,
+      opById: opsMap,
+      onSelectItem: selItem,
+      onClearSelection: clearSel,
+      onAddTextAt: addAt,
+    } = latestRef.current;
+
+    if (xPx < 0 || xPx > dw || yPx < 0 || yPx > dh) {
+      clearSel();
+      return;
+    }
+    const xPt = clamp(xPx / sx, 2, wp - 2);
+    const yPt = clamp(yPx / sy, 6, hp - 2);
+    const curveHit = hitTestCurve(xPt, yPt, regs, opsMap, isTouch ? 11.0 : 7.5);
+    if (curveHit) {
+      lastBgTapRef.current = { at: 0, x: 0, y: 0 };
+      selItem({ kind: "region", id: curveHit.id }, shiftKey);
+      return;
+    }
+    const now = Date.now();
+    const last = lastBgTapRef.current;
+    const dblRadius = isTouch ? 24 : 14;
+    if (!shiftKey && now - last.at < 400 && Math.hypot(xPx - last.x, yPx - last.y) < dblRadius) {
+      lastBgTapRef.current = { at: 0, x: 0, y: 0 };
+      addAt(Math.round(xPt * 10) / 10, Math.round(yPt * 10) / 10);
+    } else {
+      lastBgTapRef.current = { at: now, x: xPx, y: yPx };
+      clearSel();
+    }
+  };
+
+  // Native mobile (iOS / Android) canvas responder:
+  // - Two-finger pinch-to-zoom
+  // - Single tap: select curve or clear selection; double-tap: add label
+  // - Lets 1-finger drags fall through to native ScrollView panning!
   const lastBgTapRef = useRef<{ at: number; x: number; y: number }>({ at: 0, x: 0, y: 0 });
+  const nativePinchDistRef = useRef<number>(0);
+  const nativeTapStartRef = useRef<{ x: number; y: number } | null>(null);
   const canvasPan = useMemo(
     () =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: (_, gs) => Math.abs(gs.dx) > 4 || Math.abs(gs.dy) > 4,
-        onPanResponderTerminationRequest: () => false,
-        onPanResponderGrant: (evt) => {
-          const { onDragActiveChange: setDragging } = latestRef.current;
-          const ne = evt.nativeEvent as unknown as {
-            locationX: number;
-            locationY: number;
-            shiftKey?: boolean;
-            metaKey?: boolean;
-            ctrlKey?: boolean;
-          };
-          canvasShiftRef.current = Boolean(ne?.shiftKey || ne?.metaKey || ne?.ctrlKey);
-          const pt = localPointInNode(canvasNodeRef.current, ne);
-          const lx = clamp(pt.x, 0, latestRef.current.displayWidth);
-          const ly = clamp(pt.y, 0, latestRef.current.displayHeight);
-          setDragging?.(true);
-          setMarquee({ startX: lx, startY: ly, curX: lx, curY: ly });
+        onStartShouldSetPanResponder: (evt) => {
+          const touches = evt.nativeEvent.touches;
+          return !touches || touches.length <= 2;
         },
-        onPanResponderMove: (_, gs) => {
-          const { displayWidth: dw, displayHeight: dh } = latestRef.current;
-          setMarquee((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  curX: clamp(prev.startX + gs.dx, 0, dw),
-                  curY: clamp(prev.startY + gs.dy, 0, dh),
-                }
-              : null,
-          );
+        onMoveShouldSetPanResponder: (evt) => {
+          // Only claim move events for 2-finger pinch-to-zoom; let 1-finger pan scroll the ScrollView naturally!
+          return (evt.nativeEvent.touches?.length ?? 0) === 2;
+        },
+        onPanResponderTerminationRequest: (evt) => (evt.nativeEvent.touches?.length ?? 0) < 2,
+        onPanResponderGrant: (evt) => {
+          const touches = evt.nativeEvent.touches;
+          if (touches && touches.length === 2) {
+            nativeTapStartRef.current = null;
+            nativePinchDistRef.current = Math.hypot(
+              touches[1].pageX - touches[0].pageX,
+              touches[1].pageY - touches[0].pageY,
+            );
+            latestRef.current.onDragActiveChange?.(true);
+            return;
+          }
+          nativePinchDistRef.current = 0;
+          const pt = localPointInNode(canvasNodeRef.current, evt.nativeEvent);
+          nativeTapStartRef.current = {
+            x: clamp(pt.x, 0, latestRef.current.displayWidth),
+            y: clamp(pt.y, 0, latestRef.current.displayHeight),
+          };
+        },
+        onPanResponderMove: (evt) => {
+          const touches = evt.nativeEvent.touches;
+          if (touches && touches.length === 2) {
+            nativeTapStartRef.current = null;
+            const d = Math.hypot(
+              touches[1].pageX - touches[0].pageX,
+              touches[1].pageY - touches[0].pageY,
+            );
+            if (nativePinchDistRef.current > 10) {
+              const factor = d / nativePinchDistRef.current;
+              if (Number.isFinite(factor) && factor > 0.7 && factor < 1.4 && Math.abs(factor - 1) > 0.01) {
+                nativePinchDistRef.current = d;
+                latestRef.current.onZoomFactor?.(factor);
+              }
+            } else {
+              nativePinchDistRef.current = d;
+            }
+          }
         },
         onPanResponderRelease: (_, gs) => {
-          latestRef.current.onDragActiveChange?.(false);
-          setMarquee((prev) => {
-            if (!prev) return null;
-            const {
-              scaleX: sx,
-              scaleY: sy,
-              widthPt: wp,
-              heightPt: hp,
-              displayWidth: dw,
-              displayHeight: dh,
-              allRegions: regs,
-              opById: opsMap,
-              onMarqueeSelect: marqueeSel,
-              onSelectItem: selItem,
-              onClearSelection: clearSel,
-              onAddTextAt: addAt,
-            } = latestRef.current;
-            const endX = clamp(prev.startX + gs.dx, 0, dw);
-            const endY = clamp(prev.startY + gs.dy, 0, dh);
-            const x0 = Math.min(prev.startX, endX) / sx;
-            const y0 = Math.min(prev.startY, endY) / sy;
-            const x1 = Math.max(prev.startX, endX) / sx;
-            const y1 = Math.max(prev.startY, endY) / sy;
-            if (x1 - x0 >= 8 && y1 - y0 >= 8) {
-              lastBgTapRef.current = { at: 0, x: 0, y: 0 };
-              marqueeSel([
-                Math.round(x0 * 10) / 10,
-                Math.round(y0 * 10) / 10,
-                Math.round(x1 * 10) / 10,
-                Math.round(y1 * 10) / 10,
-              ]);
-            } else {
-              const xPt = clamp(prev.startX / sx, 2, wp - 2);
-              const yPt = clamp(prev.startY / sy, 6, hp - 2);
-              const curveHit = hitTestCurve(xPt, yPt, regs, opsMap);
-              if (curveHit) {
-                lastBgTapRef.current = { at: 0, x: 0, y: 0 };
-                selItem({ kind: "region", id: curveHit.id }, canvasShiftRef.current);
-              } else {
-                const now = Date.now();
-                const last = lastBgTapRef.current;
-                if (
-                  !canvasShiftRef.current &&
-                  now - last.at < 380 &&
-                  Math.hypot(prev.startX - last.x, prev.startY - last.y) < 14
-                ) {
-                  lastBgTapRef.current = { at: 0, x: 0, y: 0 };
-                  addAt(Math.round(xPt * 10) / 10, Math.round(yPt * 10) / 10);
-                } else {
-                  lastBgTapRef.current = { at: now, x: prev.startX, y: prev.startY };
-                  clearSel();
-                }
-              }
-            }
-            return null;
-          });
+          if (nativePinchDistRef.current > 0) {
+            nativePinchDistRef.current = 0;
+            latestRef.current.onDragActiveChange?.(false);
+            return;
+          }
+          const tapPt = nativeTapStartRef.current;
+          nativeTapStartRef.current = null;
+          if (tapPt && Math.abs(gs.dx) <= 8 && Math.abs(gs.dy) <= 8) {
+            handleEmptyCanvasTap(tapPt.x, tapPt.y, false);
+          }
         },
         onPanResponderTerminate: () => {
+          nativePinchDistRef.current = 0;
+          nativeTapStartRef.current = null;
           latestRef.current.onDragActiveChange?.(false);
-          setMarquee(null);
         },
       }),
     [],
@@ -492,9 +604,15 @@ export function FigureCanvas({
   const imageSource = useMemo(() => ({ uri: imageUri }), [imageUri]);
 
   const handleProgress = (item: SelectionItem, dxPx: number, dyPx: number) => {
-    if (selectedKeys.has(selectionKey(item)) && selections.length > 1) {
-      setGroupDrag({ dxPx, dyPx });
-    }
+    setActiveDrag({ leadItem: item, dxPx, dyPx });
+  };
+
+  const isItemDragged = (item: SelectionItem): boolean => {
+    if (!activeDrag) return false;
+    const leadKey = selectionKey(activeDrag.leadItem);
+    const key = selectionKey(item);
+    if (leadKey === key) return true;
+    return selectedKeys.has(leadKey) && selectedKeys.has(key);
   };
 
   // Helper to visually preview marquee intersection while dragging
@@ -506,7 +624,8 @@ export function FigureCanvas({
         y1: Math.max(marquee.startY, marquee.curY),
       }
     : null;
-  const marqueeActive = marqueeBoxPx !== null && (marqueeBoxPx.x1 - marqueeBoxPx.x0 >= 8 || marqueeBoxPx.y1 - marqueeBoxPx.y0 >= 8);
+  const marqueeActive =
+    marqueeBoxPx !== null && (marqueeBoxPx.x1 - marqueeBoxPx.x0 >= 8 || marqueeBoxPx.y1 - marqueeBoxPx.y0 >= 8);
   const inMarqueePx = (l: number, t: number, w: number, h: number) => {
     if (!marqueeActive || !marqueeBoxPx) return false;
     return l < marqueeBoxPx.x1 && l + w > marqueeBoxPx.x0 && t < marqueeBoxPx.y1 && t + h > marqueeBoxPx.y0;
@@ -546,20 +665,7 @@ export function FigureCanvas({
         latestRef.current.onDragActiveChange?.(false);
         setMarquee(null);
         if (!start) return;
-        const {
-          scaleX: sx,
-          scaleY: sy,
-          widthPt: wp,
-          heightPt: hp,
-          displayWidth: dw,
-          displayHeight: dh,
-          allRegions: regs,
-          opById: opsMap,
-          onMarqueeSelect: marqueeSel,
-          onSelectItem: selItem,
-          onClearSelection: clearSel,
-          onAddTextAt: addAt,
-        } = latestRef.current;
+        const { scaleX: sx, scaleY: sy, displayWidth: dw, displayHeight: dh, onMarqueeSelect: marqueeSel } = latestRef.current;
         const endX = clamp(x, 0, dw);
         const endY = clamp(y, 0, dh);
         const x0 = Math.min(start.x, endX) / sx;
@@ -574,30 +680,307 @@ export function FigureCanvas({
             Math.round(x1 * 10) / 10,
             Math.round(y1 * 10) / 10,
           ]);
-        } else if (x >= 0 && x <= dw && y >= 0 && y <= dh) {
-          const xPt = clamp(x / sx, 2, wp - 2);
-          const yPt = clamp(y / sy, 6, hp - 2);
-          const curveHit = hitTestCurve(xPt, yPt, regs, opsMap);
-          if (curveHit) {
-            lastBgTapRef.current = { at: 0, x: 0, y: 0 };
-            selItem({ kind: "region", id: curveHit.id }, shiftKey);
-          } else {
-            const now = Date.now();
-            const last = lastBgTapRef.current;
-            if (!shiftKey && now - last.at < 380 && Math.hypot(x - last.x, y - last.y) < 14) {
-              lastBgTapRef.current = { at: 0, x: 0, y: 0 };
-              addAt(Math.round(xPt * 10) / 10, Math.round(yPt * 10) / 10);
-            } else {
-              lastBgTapRef.current = { at: now, x, y };
-              clearSel();
-            }
-          }
         } else {
-          clearSel();
+          handleEmptyCanvasTap(x, y, shiftKey);
         }
+      },
+      onTouchTap: (x, y) => {
+        handleEmptyCanvasTap(x, y, false);
       },
     });
   }, [viewportNode]);
+
+  // Pre-compute live optimistic covers & moving cutouts (0 ms latency during drag AND while vector PNG renders!)
+  const optimisticMasks: Array<{ key: string; left: number; top: number; width: number; height: number; bg: string }> = [];
+  const optimisticCutouts: Array<{
+    key: string;
+    srcLeft: number;
+    srcTop: number;
+    srcWidth: number;
+    srcHeight: number;
+    dstLeft: number;
+    dstTop: number;
+    scale: number;
+    zIndex: number;
+  }> = [];
+  const optimisticTexts: Array<{
+    key: string;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    text: string;
+    fontSizePx: number;
+    bold: boolean;
+    italic: boolean;
+    color: string;
+    align: "left" | "center" | "right";
+    angle: number;
+  }> = [];
+  const optimisticRecolors: Array<{
+    key: string;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    fill: string;
+    stroke: string | null;
+  }> = [];
+
+  for (const reg of allRegions) {
+    const item: SelectionItem = { kind: "region", id: reg.id };
+    const op = opById.get(reg.id);
+    const rOp = renderedOpById.get(reg.id);
+    const isDeleted = op?.kind === "delete_region";
+    const wasRenderedDeleted = rOp?.kind === "delete_region";
+
+    const curDx = op?.kind === "move_region" ? op.dx : 0;
+    const curDy = op?.kind === "move_region" ? op.dy : 0;
+    const curScale = op?.kind === "move_region" && op.scale ? op.scale : 1;
+    const curRecolor = op?.kind === "move_region" ? (op.recolorHex ?? null) : null;
+
+    const rDx = rOp?.kind === "move_region" ? rOp.dx : 0;
+    const rDy = rOp?.kind === "move_region" ? rOp.dy : 0;
+    const rScale = rOp?.kind === "move_region" && rOp.scale ? rOp.scale : 1;
+    const rRecolor = rOp?.kind === "move_region" ? (rOp.recolorHex ?? null) : null;
+
+    const dragged = isItemDragged(item) && !isDeleted;
+    const dragDx = dragged && activeDrag ? activeDrag.dxPx : 0;
+    const dragDy = dragged && activeDrag ? activeDrag.dyPx : 0;
+
+    const pendingDxPx = (curDx - rDx) * scaleX;
+    const pendingDyPx = (curDy - rDy) * scaleY;
+    const totalDx = pendingDxPx + dragDx;
+    const totalDy = pendingDyPx + dragDy;
+
+    const hasMove = Math.abs(totalDx) > 0.75 || Math.abs(totalDy) > 0.75;
+    const hasScale = Math.abs(curScale - rScale) > 0.005;
+    const hasRecolor = curRecolor !== rRecolor;
+    const hasOptDelete = isDeleted && !wasRenderedDeleted;
+
+    if (!hasMove && !hasScale && !hasRecolor && !hasOptDelete) continue;
+
+    const rCx = ((reg.bbox[0] + reg.bbox[2]) * 0.5 + rDx) * scaleX;
+    const rCy = ((reg.bbox[1] + reg.bbox[3]) * 0.5 + rDy) * scaleY;
+    const rW = Math.max(4, (reg.bbox[2] - reg.bbox[0]) * scaleX * rScale);
+    const rH = Math.max(4, (reg.bbox[3] - reg.bbox[1]) * scaleY * rScale);
+    const rLeft = rCx - rW * 0.5;
+    const rTop = rCy - rH * 0.5;
+
+    const canOpaqueMask = reg.elementType !== "curve" && reg.elementType !== "axis";
+    if (!wasRenderedDeleted && canOpaqueMask && (hasMove || hasScale || hasOptDelete)) {
+      optimisticMasks.push({
+        key: `rmask_${reg.id}`,
+        left: rLeft - 1,
+        top: rTop - 1,
+        width: rW + 2,
+        height: rH + 2,
+        bg: reg.bgColor || "#ffffff",
+      });
+    }
+
+    if (isDeleted) continue;
+
+    if (curRecolor && (reg.elementType === "bar" || reg.elementType === "shape") && (hasRecolor || hasMove || hasScale)) {
+      const dstW = rW * (curScale / rScale);
+      const dstH = rH * (curScale / rScale);
+      const dstCx = rCx + totalDx;
+      const dstCy = rCy + totalDy;
+      optimisticRecolors.push({
+        key: `rcol_${reg.id}`,
+        left: dstCx - dstW * 0.5 + 1,
+        top: dstCy - dstH * 0.5 + 1,
+        width: Math.max(2, dstW - 2),
+        height: Math.max(2, dstH - 2),
+        fill: curRecolor,
+        stroke: reg.strokeColor ?? null,
+      });
+    } else if (!wasRenderedDeleted && reg.elementType !== "curve" && (hasMove || hasScale)) {
+      optimisticCutouts.push({
+        key: `rcut_${reg.id}`,
+        srcLeft: rLeft,
+        srcTop: rTop,
+        srcWidth: rW,
+        srcHeight: rH,
+        dstLeft: rLeft + totalDx,
+        dstTop: rTop + totalDy,
+        scale: curScale / rScale,
+        zIndex: dragged ? 17 : 15,
+      });
+    }
+  }
+
+  for (const t of texts) {
+    const item: SelectionItem = { kind: "text", id: t.id };
+    const op = opById.get(t.id);
+    const rOp = renderedOpById.get(t.id);
+    const isDeleted = op?.kind === "delete_text";
+    const wasRenderedDeleted = rOp?.kind === "delete_text";
+    const isInline = inlineEditTarget?.kind === "text" && inlineEditTarget.id === t.id;
+
+    const curDx = op?.kind === "edit_text" ? op.dx : 0;
+    const curDy = op?.kind === "edit_text" ? op.dy : 0;
+    const curText = op?.kind === "edit_text" ? op.newText : t.text;
+    const curSize = op?.kind === "edit_text" ? op.fontSize : t.fontSize;
+    const curBold = op?.kind === "edit_text" ? op.bold : t.bold;
+    const curItalic = op?.kind === "edit_text" ? op.italic : t.italic;
+    const curColor = op?.kind === "edit_text" ? op.color : t.color;
+    const curAlign = op?.kind === "edit_text" ? (op.align ?? "left") : "left";
+
+    const rDx = rOp?.kind === "edit_text" ? rOp.dx : 0;
+    const rDy = rOp?.kind === "edit_text" ? rOp.dy : 0;
+    const rText = rOp?.kind === "edit_text" ? rOp.newText : t.text;
+    const rSize = rOp?.kind === "edit_text" ? rOp.fontSize : t.fontSize;
+    const rBold = rOp?.kind === "edit_text" ? rOp.bold : t.bold;
+    const rItalic = rOp?.kind === "edit_text" ? rOp.italic : t.italic;
+    const rColor = rOp?.kind === "edit_text" ? rOp.color : t.color;
+    const rAlign = rOp?.kind === "edit_text" ? (rOp.align ?? "left") : "left";
+
+    const dragged = isItemDragged(item) && !isDeleted;
+    const dragDx = dragged && activeDrag ? activeDrag.dxPx : 0;
+    const dragDy = dragged && activeDrag ? activeDrag.dyPx : 0;
+
+    const pendingDxPx = (curDx - rDx) * scaleX;
+    const pendingDyPx = (curDy - rDy) * scaleY;
+    const totalDx = pendingDxPx + dragDx;
+    const totalDy = pendingDyPx + dragDy;
+
+    const hasMove = Math.abs(totalDx) > 0.75 || Math.abs(totalDy) > 0.75;
+    const hasStyleOrContentChange =
+      !isDeleted &&
+      (curText !== rText ||
+        Math.abs(curSize - rSize) > 0.05 ||
+        curBold !== rBold ||
+        curItalic !== rItalic ||
+        curColor !== rColor ||
+        curAlign !== rAlign);
+    const hasOptDelete = isDeleted && !wasRenderedDeleted;
+
+    if (!hasMove && !hasStyleOrContentChange && !hasOptDelete) continue;
+
+    const pad = 1.5;
+    const rLeft = (t.bbox[0] + rDx) * scaleX - pad;
+    const rTop = (t.bbox[1] + rDy) * scaleY - pad;
+    const rW = Math.max(8, (t.bbox[2] - t.bbox[0]) * scaleX + pad * 2);
+    const rH = Math.max(8, (t.bbox[3] - t.bbox[1]) * scaleY + pad * 2);
+
+    if (!wasRenderedDeleted) {
+      optimisticMasks.push({
+        key: `tmask_${t.id}`,
+        left: rLeft,
+        top: rTop,
+        width: rW,
+        height: rH,
+        bg: t.bgColor || "#ffffff",
+      });
+    }
+
+    if (isDeleted || isInline) continue;
+
+    // Pixel-perfect cutout whenever the rendered text matches current text & style (moves rotated/math/embedded fonts flawlessly!)
+    const canUseCutout = !wasRenderedDeleted && !hasStyleOrContentChange && rText.length <= t.text.length * 1.18 + 2;
+    if (canUseCutout && hasMove) {
+      optimisticCutouts.push({
+        key: `tcut_${t.id}`,
+        srcLeft: rLeft,
+        srcTop: rTop,
+        srcWidth: rW,
+        srcHeight: rH,
+        dstLeft: rLeft + totalDx,
+        dstTop: rTop + totalDy,
+        scale: 1,
+        zIndex: dragged ? 18 : 16,
+      });
+    } else if (hasStyleOrContentChange || hasMove) {
+      const fontPx = Math.max(8, curSize * scaleY);
+      const estW = Math.max(rW, curText.length * fontPx * 0.62 + 8);
+      const boxLeft =
+        curAlign === "center"
+          ? rLeft + totalDx + (rW - estW) * 0.5
+          : curAlign === "right"
+            ? rLeft + totalDx + (rW - estW)
+            : rLeft + totalDx;
+      optimisticTexts.push({
+        key: `ttxt_${t.id}`,
+        left: boxLeft,
+        top: rTop + totalDy,
+        width: estW,
+        height: Math.max(rH, fontPx * 1.3),
+        text: curText,
+        fontSizePx: fontPx,
+        bold: curBold,
+        italic: curItalic,
+        color: curColor,
+        align: curAlign,
+        angle: t.angle,
+      });
+    }
+  }
+
+  for (const op of addedOps) {
+    const item: SelectionItem = { kind: "added", id: op.id };
+    const isInline = inlineEditTarget?.kind === "added" && inlineEditTarget.id === op.id;
+    const rOp = renderedOpById.get(op.id);
+    const dragged = isItemDragged(item);
+    const dragDx = dragged && activeDrag ? activeDrag.dxPx : 0;
+    const dragDy = dragged && activeDrag ? activeDrag.dyPx : 0;
+
+    const rAdded = rOp?.kind === "add_text" ? rOp : null;
+    const estW = Math.max(40, op.text.length * op.fontSize * 0.64 * scaleX + 10);
+    const estH = Math.max(16, op.fontSize * 1.35 * scaleY + 4);
+    const alignOff = op.align === "center" ? -estW * 0.5 : op.align === "right" ? -estW : 0;
+    const dstLeft = op.x * scaleX + alignOff + dragDx;
+    const dstTop = (op.y - op.fontSize) * scaleY + dragDy;
+
+    const changed =
+      !rAdded ||
+      rAdded.text !== op.text ||
+      Math.abs(rAdded.x - op.x) > 0.1 ||
+      Math.abs(rAdded.y - op.y) > 0.1 ||
+      Math.abs(rAdded.fontSize - op.fontSize) > 0.1 ||
+      rAdded.bold !== op.bold ||
+      rAdded.italic !== op.italic ||
+      rAdded.color !== op.color ||
+      (rAdded.align ?? "left") !== (op.align ?? "left") ||
+      Math.abs(dragDx) > 0.75 ||
+      Math.abs(dragDy) > 0.75;
+
+    if (!changed) continue;
+
+    if (rAdded) {
+      const rW = Math.max(40, rAdded.text.length * rAdded.fontSize * 0.64 * scaleX + 12);
+      const rH = Math.max(16, rAdded.fontSize * 1.4 * scaleY + 4);
+      const rAlignOff = rAdded.align === "center" ? -rW * 0.5 : rAdded.align === "right" ? -rW : 0;
+      optimisticMasks.push({
+        key: `amask_${op.id}`,
+        left: rAdded.x * scaleX + rAlignOff - 2,
+        top: (rAdded.y - rAdded.fontSize) * scaleY - 2,
+        width: rW + 4,
+        height: rH + 4,
+        bg: "#ffffff",
+      });
+    }
+
+    if (!isInline) {
+      optimisticTexts.push({
+        key: `atxt_${op.id}`,
+        left: dstLeft,
+        top: dstTop,
+        width: estW,
+        height: estH,
+        text: op.text,
+        fontSizePx: Math.max(8, op.fontSize * scaleY),
+        bold: op.bold,
+        italic: op.italic,
+        color: op.color,
+        align: op.align ?? "left",
+        angle: op.angle ?? 0,
+      });
+    }
+  }
+
+  const minHitW = isTouch ? 28 : 16;
+  const minHitH = isTouch ? 24 : 14;
 
   return (
     <View
@@ -619,19 +1002,101 @@ export function FigureCanvas({
         <Image source={imageSource} resizeMode="stretch" style={{ width: displayWidth, height: displayHeight }} />
       </View>
 
-      {/* Non-text Graphic Elements: Legends, Bars, Shapes, Brackets, Error Bars, Axis Lines, Images, & Selected Curves */}
+      {/* Instant 0ms Optimistic Visual Layer: masks old positions & glides actual text/shapes at 60 FPS! */}
+      {optimisticMasks.map((m) => (
+        <View
+          key={m.key}
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: m.left,
+            top: m.top,
+            width: m.width,
+            height: m.height,
+            backgroundColor: m.bg,
+            zIndex: 10,
+          }}
+        />
+      ))}
+
+      {optimisticRecolors.map((r) => (
+        <View
+          key={r.key}
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: r.left,
+            top: r.top,
+            width: r.width,
+            height: r.height,
+            backgroundColor: r.fill,
+            borderWidth: r.stroke ? 1 : 0,
+            borderColor: r.stroke ?? "transparent",
+            zIndex: 14,
+          }}
+        />
+      ))}
+
+      {optimisticCutouts.map((c) => (
+        <PixelCutout
+          key={c.key}
+          imageSource={imageSource}
+          displayWidth={displayWidth}
+          displayHeight={displayHeight}
+          srcLeft={c.srcLeft}
+          srcTop={c.srcTop}
+          srcWidth={c.srcWidth}
+          srcHeight={c.srcHeight}
+          dstLeft={c.dstLeft}
+          dstTop={c.dstTop}
+          scale={c.scale}
+          zIndex={c.zIndex}
+        />
+      ))}
+
+      {optimisticTexts.map((ot) => (
+        <View
+          key={ot.key}
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: ot.left,
+            top: ot.top,
+            width: ot.width,
+            minHeight: ot.height,
+            justifyContent: "center",
+            zIndex: 17,
+            ...(Math.abs(ot.angle) > 0.5 ? { transform: [{ rotate: `${-ot.angle}deg` }] } : {}),
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              color: ot.color,
+              fontSize: ot.fontSizePx,
+              fontWeight: ot.bold ? "700" : "400",
+              fontStyle: ot.italic ? "italic" : "normal",
+              textAlign: ot.align,
+            }}
+          >
+            {ot.text}
+          </Text>
+        </View>
+      ))}
+
+      {/* Interactive Hitboxes Layer (automatically passes through while a marquee rectangle is being drawn) */}
       <View
         pointerEvents={marquee !== null ? "none" : "box-none"}
-        style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}
+        style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 20 }}
       >
-      {allRegions.map((reg) => {
+        {/* Non-text Graphic Elements: Legends, Bars, Shapes, Brackets, Error Bars, Axis Lines, Images, & Selected Curves */}
+        {allRegions.map((reg) => {
           const item: SelectionItem = { kind: "region", id: reg.id };
           const op = opById.get(reg.id);
           const isSelected = selectedKeys.has(selectionKey(item));
           const isMoved = op?.kind === "move_region";
           const isDeleted = op?.kind === "delete_region";
 
-          // Curves use direct polyline hit-testing when unselected so their diagonal bbox never blocks marquee dragging
           if (reg.elementType === "curve" && !isSelected && !isMoved && !isDeleted) {
             return null;
           }
@@ -640,33 +1105,45 @@ export function FigureCanvas({
           const curDy = isMoved ? op.dy : 0;
           const curScale = isMoved && op.scale ? op.scale : 1;
 
-          const baseW = Math.max(8, (reg.bbox[2] - reg.bbox[0]) * scaleX);
-          const baseH = Math.max(8, (reg.bbox[3] - reg.bbox[1]) * scaleY);
-          const width = baseW * curScale;
-          const height = baseH * curScale;
           const cx = ((reg.bbox[0] + reg.bbox[2]) * 0.5 + curDx) * scaleX;
           const cy = ((reg.bbox[1] + reg.bbox[3]) * 0.5 + curDy) * scaleY;
+          const rawW = (reg.bbox[2] - reg.bbox[0]) * scaleX * curScale;
+          const rawH = (reg.bbox[3] - reg.bbox[1]) * scaleY * curScale;
+          const width = Math.max(isTouch ? 24 : 12, rawW);
+          const height = Math.max(isTouch ? 24 : 12, rawH);
           const left = cx - width * 0.5;
           const top = cy - height * 0.5;
           const marqueeHit = inMarqueePx(left, top, width, height);
 
-          const borderColor = isDeleted
-            ? "#dc2626"
-            : isSelected || marqueeHit
+          const isSmallShape =
+            reg.elementType === "bar" ||
+            reg.elementType === "error_bar" ||
+            reg.elementType === "bracket" ||
+            reg.elementType === "axis";
+          const baseZ = isSmallShape ? 16 : 8;
+
+          const borderColor =
+            isSelected || marqueeHit
               ? "#0d9488"
-              : isMoved
-                ? "#059669"
-                : showOutlines
-                  ? shapeOutlineColor(reg.elementType)
+              : isDeleted
+                ? "rgba(220, 38, 38, 0.78)"
+                : isMoved
+                  ? "rgba(13, 148, 136, 0.9)"
+                  : showOutlines
+                    ? shapeOutlineColor(reg.elementType)
+                    : "transparent";
+
+          const bgColor =
+            isSelected || marqueeHit
+              ? "rgba(13, 148, 136, 0.14)"
+              : isDeleted
+                ? "rgba(220, 38, 38, 0.10)"
+                : isMoved
+                  ? "rgba(13, 148, 136, 0.08)"
                   : "transparent";
 
-          const bgColor = isDeleted
-            ? "rgba(220, 38, 38, 0.12)"
-            : isSelected || marqueeHit
-              ? "rgba(13, 148, 136, 0.16)"
-              : isMoved
-                ? "rgba(5, 150, 105, 0.08)"
-                : "transparent";
+          const draggedExternally =
+            activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
 
           return (
             <DraggableHitbox
@@ -675,17 +1152,18 @@ export function FigureCanvas({
               top={top}
               width={width}
               height={height}
-              zIndex={isSelected ? 50 : reg.elementType === "axis" ? 9 : 12}
-              borderWidth={isSelected || marqueeHit ? 2 : showOutlines || isMoved || isDeleted ? 1 : 0}
+              zIndex={isSelected ? 52 : baseZ}
+              borderWidth={isSelected || marqueeHit ? 2 : showOutlines || isMoved || isDeleted ? 1.5 : 0}
               borderStyle={isSelected ? "solid" : "dashed"}
               borderColor={borderColor}
               backgroundColor={bgColor}
               borderRadius={3}
               draggable={!isDeleted}
+              isTouch={isTouch}
               scaleX={scaleX}
               scaleY={scaleY}
-              externalDragDx={isSelected && groupDrag ? groupDrag.dxPx : 0}
-              externalDragDy={isSelected && groupDrag ? groupDrag.dyPx : 0}
+              externalDragDx={draggedExternally && activeDrag ? activeDrag.dxPx : 0}
+              externalDragDy={draggedExternally && activeDrag ? activeDrag.dyPx : 0}
               badgeText={isDeleted ? `Deleted ${reg.elementType}` : isSelected && selections.length === 1 ? reg.elementType : undefined}
               badgeColor={isDeleted ? "#dc2626" : "#0d9488"}
               onTap={(shift) => onSelectItem(item, shift)}
@@ -697,7 +1175,7 @@ export function FigureCanvas({
               onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
               onDragEnd={(dxPt, dyPt) => {
                 hitboxDraggingRef.current = false;
-                setGroupDrag(null);
+                setActiveDrag(null);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
                   onMoveItemOrGroup(item, dxPt, dyPt);
@@ -707,8 +1185,8 @@ export function FigureCanvas({
           );
         })}
 
-      {/* Text Labels & Headings */}
-      {texts.map((t) => {
+        {/* Text Labels & Headings */}
+        {texts.map((t) => {
           const item: SelectionItem = { kind: "text", id: t.id };
           const op = opById.get(t.id);
           const isSelected = selectedKeys.has(selectionKey(item));
@@ -719,10 +1197,14 @@ export function FigureCanvas({
           const curDy = isEdited ? op.dy : 0;
 
           const pad = 2;
-          const left = (t.bbox[0] + curDx) * scaleX - pad;
-          const top = (t.bbox[1] + curDy) * scaleY - pad;
-          const width = Math.max(16, (t.bbox[2] - t.bbox[0]) * scaleX + pad * 2);
-          const height = Math.max(14, (t.bbox[3] - t.bbox[1]) * scaleY + pad * 2);
+          const rawLeft = (t.bbox[0] + curDx) * scaleX - pad;
+          const rawTop = (t.bbox[1] + curDy) * scaleY - pad;
+          const rawW = (t.bbox[2] - t.bbox[0]) * scaleX + pad * 2;
+          const rawH = (t.bbox[3] - t.bbox[1]) * scaleY + pad * 2;
+          const width = Math.max(minHitW, rawW);
+          const height = Math.max(minHitH, rawH);
+          const left = rawLeft - (width - rawW) * 0.5;
+          const top = rawTop - (height - rawH) * 0.5;
           const marqueeHit = inMarqueePx(left, top, width, height);
 
           const isHeading = t.role === "heading" || t.role === "panel_label";
@@ -741,7 +1223,7 @@ export function FigureCanvas({
 
           const bgColor =
             isSelected || marqueeHit
-              ? "rgba(37, 99, 235, 0.16)"
+              ? "rgba(37, 99, 235, 0.14)"
               : isDeleted
                 ? "rgba(220, 38, 38, 0.12)"
                 : isEdited
@@ -811,6 +1293,9 @@ export function FigureCanvas({
             );
           }
 
+          const draggedExternally =
+            activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
+
           return (
             <DraggableHitbox
               key={t.id}
@@ -825,10 +1310,11 @@ export function FigureCanvas({
               backgroundColor={bgColor}
               borderRadius={2}
               draggable={!isDeleted}
+              isTouch={isTouch}
               scaleX={scaleX}
               scaleY={scaleY}
-              externalDragDx={isSelected && groupDrag ? groupDrag.dxPx : 0}
-              externalDragDy={isSelected && groupDrag ? groupDrag.dyPx : 0}
+              externalDragDx={draggedExternally && activeDrag ? activeDrag.dxPx : 0}
+              externalDragDy={draggedExternally && activeDrag ? activeDrag.dyPx : 0}
               badgeColor="#2563eb"
               onTap={(shift) => onSelectItem(item, shift)}
               onDoubleTap={!isDeleted ? () => onStartInlineEdit({ kind: "text", id: t.id }) : undefined}
@@ -840,7 +1326,7 @@ export function FigureCanvas({
               onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
               onDragEnd={(dxPt, dyPt) => {
                 hitboxDraggingRef.current = false;
-                setGroupDrag(null);
+                setActiveDrag(null);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
                   onMoveItemOrGroup(item, dxPt, dyPt);
@@ -850,110 +1336,114 @@ export function FigureCanvas({
           );
         })}
 
-      {/* Newly added text labels */}
-      {addedOps.map((op) => {
-        const item: SelectionItem = { kind: "added", id: op.id };
-        const isSelected = selectedKeys.has(selectionKey(item));
-        const estW = Math.max(40, op.text.length * op.fontSize * 0.62 * scaleX + 10);
-        const estH = Math.max(18, op.fontSize * 1.35 * scaleY + 4);
-        const alignOffset = op.align === "center" ? -estW * 0.5 : op.align === "right" ? -estW : 0;
-        const left = op.x * scaleX + alignOffset - 3;
-        const top = (op.y - op.fontSize) * scaleY - 2;
-        const marqueeHit = inMarqueePx(left, top, estW, estH);
+        {/* Newly added text labels */}
+        {addedOps.map((op) => {
+          const item: SelectionItem = { kind: "added", id: op.id };
+          const isSelected = selectedKeys.has(selectionKey(item));
+          const estW = Math.max(40, op.text.length * op.fontSize * 0.62 * scaleX + 10);
+          const estH = Math.max(isTouch ? 24 : 18, op.fontSize * 1.35 * scaleY + 4);
+          const alignOffset = op.align === "center" ? -estW * 0.5 : op.align === "right" ? -estW : 0;
+          const left = op.x * scaleX + alignOffset - 3;
+          const top = (op.y - op.fontSize) * scaleY - 2;
+          const marqueeHit = inMarqueePx(left, top, estW, estH);
 
-        const isInlineEditing = inlineEditTarget?.kind === "added" && inlineEditTarget.id === op.id;
-        if (isInlineEditing) {
-          const fontPx = Math.max(11, Math.round(op.fontSize * scaleY));
-          const boxWidth = Math.min(displayWidth - 8, Math.max(110, op.text.length * fontPx * 0.68 + 28));
-          const boxHeight = Math.max(24, fontPx + 10);
-          const alignOff = op.align === "center" ? -boxWidth * 0.5 : op.align === "right" ? -boxWidth : 0;
-          const boxLeft = clamp(op.x * scaleX + alignOff - 3, 4, Math.max(4, displayWidth - boxWidth - 4));
+          const isInlineEditing = inlineEditTarget?.kind === "added" && inlineEditTarget.id === op.id;
+          if (isInlineEditing) {
+            const fontPx = Math.max(11, Math.round(op.fontSize * scaleY));
+            const boxWidth = Math.min(displayWidth - 8, Math.max(110, op.text.length * fontPx * 0.68 + 28));
+            const boxHeight = Math.max(24, fontPx + 10);
+            const alignOff = op.align === "center" ? -boxWidth * 0.5 : op.align === "right" ? -boxWidth : 0;
+            const boxLeft = clamp(op.x * scaleX + alignOff - 3, 4, Math.max(4, displayWidth - boxWidth - 4));
+
+            return (
+              <View
+                key={`inline_${op.id}`}
+                ref={(node) => markWebHitbox(node, "inline")}
+                testID="pdf-inline-input"
+                style={{
+                  position: "absolute",
+                  left: boxLeft,
+                  top: Math.max(2, top - 3),
+                  width: boxWidth,
+                  minHeight: boxHeight,
+                  backgroundColor: "#ffffff",
+                  borderWidth: 2,
+                  borderColor: "#7c3aed",
+                  borderRadius: 4,
+                  zIndex: 96,
+                  justifyContent: "center",
+                }}
+              >
+                <TextInput
+                  autoFocus
+                  selectTextOnFocus
+                  value={op.text}
+                  onChangeText={(val) => onInlineTextChange({ kind: "added", id: op.id }, val)}
+                  onSubmitEditing={onFinishInlineEdit}
+                  onBlur={onFinishInlineEdit}
+                  onKeyPress={(e) => {
+                    if (e.nativeEvent.key === "Escape") onFinishInlineEdit();
+                  }}
+                  style={{
+                    color: op.color,
+                    fontSize: fontPx,
+                    fontWeight: op.bold ? "700" : "400",
+                    fontStyle: op.italic ? "italic" : "normal",
+                    textAlign: op.align ?? "left",
+                    paddingHorizontal: 4,
+                    paddingVertical: 1,
+                    minHeight: boxHeight - 4,
+                  }}
+                />
+              </View>
+            );
+          }
+
+          const draggedExternally =
+            activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
 
           return (
-            <View
-              key={`inline_${op.id}`}
-              ref={(node) => markWebHitbox(node, "inline")}
-              testID="pdf-inline-input"
-              style={{
-                position: "absolute",
-                left: boxLeft,
-                top: Math.max(2, top - 3),
-                width: boxWidth,
-                minHeight: boxHeight,
-                backgroundColor: "#ffffff",
-                borderWidth: 2,
-                borderColor: "#7c3aed",
-                borderRadius: 4,
-                zIndex: 96,
-                justifyContent: "center",
+            <DraggableHitbox
+              key={op.id}
+              left={left}
+              top={top}
+              width={estW}
+              height={estH}
+              zIndex={isSelected ? 58 : 34}
+              borderWidth={isSelected || marqueeHit ? 2 : 1}
+              borderStyle={isSelected ? "solid" : "dashed"}
+              borderColor={isSelected || marqueeHit ? "#7c3aed" : "rgba(124, 58, 237, 0.72)"}
+              backgroundColor={isSelected || marqueeHit ? "rgba(124, 58, 237, 0.14)" : "rgba(124, 58, 237, 0.06)"}
+              borderRadius={3}
+              draggable
+              isTouch={isTouch}
+              scaleX={scaleX}
+              scaleY={scaleY}
+              externalDragDx={draggedExternally && activeDrag ? activeDrag.dxPx : 0}
+              externalDragDy={draggedExternally && activeDrag ? activeDrag.dyPx : 0}
+              badgeColor="#7c3aed"
+              onTap={(shift) => onSelectItem(item, shift)}
+              onDoubleTap={() => onStartInlineEdit({ kind: "added", id: op.id })}
+              onDragStart={() => {
+                hitboxDraggingRef.current = true;
+                setMarquee(null);
+                onDragActiveChange?.(true);
               }}
-            >
-              <TextInput
-                autoFocus
-                selectTextOnFocus
-                value={op.text}
-                onChangeText={(val) => onInlineTextChange({ kind: "added", id: op.id }, val)}
-                onSubmitEditing={onFinishInlineEdit}
-                onBlur={onFinishInlineEdit}
-                onKeyPress={(e) => {
-                  if (e.nativeEvent.key === "Escape") onFinishInlineEdit();
-                }}
-                style={{
-                  color: op.color,
-                  fontSize: fontPx,
-                  fontWeight: op.bold ? "700" : "400",
-                  fontStyle: op.italic ? "italic" : "normal",
-                  textAlign: op.align ?? "left",
-                  paddingHorizontal: 4,
-                  paddingVertical: 1,
-                  minHeight: boxHeight - 4,
-                }}
-              />
-            </View>
+              onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
+              onDragEnd={(dxPt, dyPt) => {
+                hitboxDraggingRef.current = false;
+                setActiveDrag(null);
+                onDragActiveChange?.(false);
+                if (dxPt !== 0 || dyPt !== 0) {
+                  onMoveItemOrGroup(item, dxPt, dyPt);
+                }
+              }}
+            />
           );
-        }
-
-        return (
-          <DraggableHitbox
-            key={op.id}
-            left={left}
-            top={top}
-            width={estW}
-            height={estH}
-            zIndex={isSelected ? 58 : 34}
-            borderWidth={isSelected || marqueeHit ? 2 : 1}
-            borderStyle={isSelected ? "solid" : "dashed"}
-            borderColor={isSelected || marqueeHit ? "#7c3aed" : "rgba(124, 58, 237, 0.72)"}
-            backgroundColor={isSelected || marqueeHit ? "rgba(124, 58, 237, 0.14)" : "rgba(124, 58, 237, 0.06)"}
-            borderRadius={3}
-            draggable
-            scaleX={scaleX}
-            scaleY={scaleY}
-            externalDragDx={isSelected && groupDrag ? groupDrag.dxPx : 0}
-            externalDragDy={isSelected && groupDrag ? groupDrag.dyPx : 0}
-            badgeColor="#7c3aed"
-            onTap={(shift) => onSelectItem(item, shift)}
-            onDoubleTap={() => onStartInlineEdit({ kind: "added", id: op.id })}
-            onDragStart={() => {
-              hitboxDraggingRef.current = true;
-              setMarquee(null);
-              onDragActiveChange?.(true);
-            }}
-            onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
-            onDragEnd={(dxPt, dyPt) => {
-              hitboxDraggingRef.current = false;
-              setGroupDrag(null);
-              onDragActiveChange?.(false);
-              if (dxPt !== 0 || dyPt !== 0) {
-                onMoveItemOrGroup(item, dxPt, dyPt);
-              }
-            }}
-          />
-        );
-      })}
+        })}
+      </View>
 
       {/* Live Figma-style marquee selection rectangle */}
-      </View>
       {marqueeActive && marqueeBoxPx && (
         <View
           pointerEvents="none"
@@ -972,22 +1462,22 @@ export function FigureCanvas({
         />
       )}
 
-      {/* Subtle status badge while vector preview re-renders */}
+      {/* Subtle status badge only while vector render is updating */}
       {previewPending && (
         <View
           pointerEvents="none"
           style={{
             position: "absolute",
-            top: 8,
             right: 8,
-            backgroundColor: "rgba(15, 23, 42, 0.78)",
+            bottom: 8,
+            backgroundColor: "rgba(15, 23, 42, 0.72)",
             paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 6,
-            zIndex: 75,
+            paddingVertical: 3,
+            borderRadius: 4,
+            zIndex: 90,
           }}
         >
-          <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>Updating vector preview…</Text>
+          <Text style={{ color: "#ffffff", fontSize: 10, fontWeight: "600" }}>Updating vector…</Text>
         </View>
       )}
     </View>

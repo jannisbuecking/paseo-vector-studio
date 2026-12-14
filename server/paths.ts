@@ -30,10 +30,31 @@ function isInside(root: string, target: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+async function resolveRealOrNearestAncestor(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    const parts: string[] = [];
+    let cur = target;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return target;
+      parts.unshift(basename(cur));
+      cur = parent;
+      try {
+        const realParent = await realpath(cur);
+        return resolve(realParent, ...parts);
+      } catch {
+        // Keep walking up until an existing ancestor is found
+      }
+    }
+  }
+}
+
 export async function resolveWorkspaceFile(root: string, relOrAbsPath: string): Promise<{ absPath: string; relPath: string }> {
   const normalizedRoot = await realpath(root);
   const candidate = isAbsolute(relOrAbsPath) ? resolve(relOrAbsPath) : resolve(normalizedRoot, relOrAbsPath);
-  const realTarget = await realpath(candidate).catch(() => candidate);
+  const realTarget = await resolveRealOrNearestAncestor(candidate);
   if (!isInside(normalizedRoot, realTarget)) {
     throw new Error(`Path is outside workspace: ${relOrAbsPath}`);
   }

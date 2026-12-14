@@ -20,9 +20,20 @@ interface GestureEventLike {
   preventDefault(): void;
 }
 
+interface TouchPointLike {
+  clientX: number;
+  clientY: number;
+}
+
+interface TouchEventLike {
+  touches: ArrayLike<TouchPointLike>;
+  preventDefault(): void;
+}
+
 interface PointerEventLike {
   button?: number;
   pointerId?: number;
+  pointerType?: string;
   clientX: number;
   clientY: number;
   shiftKey?: boolean;
@@ -34,6 +45,7 @@ interface PointerEventLike {
 
 interface KeyboardEventLike {
   key: string;
+  code?: string;
   shiftKey?: boolean;
   metaKey?: boolean;
   ctrlKey?: boolean;
@@ -61,10 +73,63 @@ interface DomElementLike {
     whiteSpace?: string;
     width?: string;
     boxShadow?: string;
+    touchAction?: string;
   };
   addEventListener?(type: string, listener: (evt: unknown) => void, options?: { passive?: boolean }): void;
   removeEventListener?(type: string, listener: (evt: unknown) => void): void;
   getBoundingClientRect?(): DomRectLike;
+}
+
+interface WindowLike {
+  addEventListener(type: string, listener: (evt: unknown) => void): void;
+  removeEventListener(type: string, listener: (evt: unknown) => void): void;
+  matchMedia?(query: string): { matches: boolean };
+  navigator?: {
+    platform?: string;
+    userAgent?: string;
+    maxTouchPoints?: number;
+  };
+}
+
+declare const window: WindowLike | undefined;
+
+export interface PlatformInfo {
+  isMac: boolean;
+  isTouchDevice: boolean;
+  isFinePointer: boolean;
+  modSymbol: string;
+}
+
+export function getPlatformInfo(): PlatformInfo {
+  if (Platform.OS !== "web" || typeof window === "undefined") {
+    return {
+      isMac: false,
+      isTouchDevice: true,
+      isFinePointer: false,
+      modSymbol: "",
+    };
+  }
+  const nav = window.navigator;
+  const plat = (nav?.platform ?? "").toLowerCase();
+  const ua = (nav?.userAgent ?? "").toLowerCase();
+  const isIOS = /iphone|ipad|ipod/.test(ua) || (plat === "macintel" && (nav?.maxTouchPoints ?? 0) > 1);
+  const isAndroid = /android/.test(ua);
+  const isMac = !isIOS && (plat.includes("mac") || ua.includes("mac os"));
+  const finePointer = window.matchMedia ? window.matchMedia("(hover: hover) and (pointer: fine)").matches : !(isIOS || isAndroid);
+  const isTouchDevice = isIOS || isAndroid || !finePointer;
+  return {
+    isMac,
+    isTouchDevice,
+    isFinePointer: finePointer,
+    modSymbol: isTouchDevice ? "" : isMac ? "⌘" : "Ctrl+",
+  };
+}
+
+export function formatShortcutLabel(label: string, macCombo?: string, pcCombo?: string): string {
+  const info = getPlatformInfo();
+  if (info.isTouchDevice) return label;
+  const combo = info.isMac ? macCombo : pcCombo;
+  return combo ? `${label} (${combo})` : label;
 }
 
 export function markWebHitbox(node: unknown, role: "hitbox" | "inline"): void {
@@ -74,6 +139,7 @@ export function markWebHitbox(node: unknown, role: "hitbox" | "inline"): void {
   if (role === "hitbox" && el.style) {
     el.style.cursor = "grab";
     el.style.userSelect = "none";
+    el.style.touchAction = "none";
   }
 }
 
@@ -101,6 +167,8 @@ export function styleWebTooltip(node: unknown): void {
 
 export function attachWebHover(node: unknown, onChange: (hovered: boolean) => void): () => void {
   if (Platform.OS !== "web" || !node || typeof node !== "object") return () => {};
+  // Avoid sticky hover tooltips on touchscreens
+  if (!getPlatformInfo().isFinePointer) return () => {};
   const el = node as DomElementLike;
   if (typeof el.addEventListener !== "function" || typeof el.removeEventListener !== "function") {
     return () => {};
@@ -115,17 +183,12 @@ export function attachWebHover(node: unknown, onChange: (hovered: boolean) => vo
   };
 }
 
-interface WindowLike {
-  addEventListener(type: string, listener: (evt: unknown) => void): void;
-  removeEventListener(type: string, listener: (evt: unknown) => void): void;
-}
-
-declare const window: WindowLike | undefined;
-
 /**
- * Enable native 2D browser scrolling (smooth macOS trackpad horizontal & vertical swiping)
- * and attach macOS trackpad pinch-to-zoom (wheel with ctrlKey + Safari gesture events)
- * to a single React Native Web viewport View node.
+ * Enable native 2D browser scrolling (smooth trackpad/touch swiping in both X and Y)
+ * and attach pinch-to-zoom for:
+ * - macOS / Windows / Linux precision touchpads (wheel with ctrlKey/metaKey)
+ * - Safari macOS/iOS trackpad gesture events (gesturestart/gesturechange)
+ * - Mobile & tablet touchscreens (two-finger touchstart/touchmove pinch)
  */
 export function attachTrackpadGestures(
   hostNode: unknown,
@@ -175,14 +238,56 @@ export function attachTrackpadGestures(
     }
   };
 
+  // Two-finger touchscreen pinch-to-zoom (iOS, Android, iPad, Windows touch)
+  let lastPinchDist = 0;
+  const touchDist = (touches: ArrayLike<TouchPointLike>): number => {
+    const dx = touches[1].clientX - touches[0].clientX;
+    const dy = touches[1].clientY - touches[0].clientY;
+    return Math.hypot(dx, dy);
+  };
+  const onTouchStart = (raw: unknown) => {
+    const evt = raw as TouchEventLike;
+    if (evt.touches && evt.touches.length === 2) {
+      lastPinchDist = touchDist(evt.touches);
+    } else {
+      lastPinchDist = 0;
+    }
+  };
+  const onTouchMove = (raw: unknown) => {
+    const evt = raw as TouchEventLike;
+    if (evt.touches && evt.touches.length === 2 && lastPinchDist > 10) {
+      evt.preventDefault();
+      const d = touchDist(evt.touches);
+      const factor = d / lastPinchDist;
+      if (Number.isFinite(factor) && factor > 0.7 && factor < 1.4 && Math.abs(factor - 1) > 0.008) {
+        lastPinchDist = d;
+        onZoomFactor(factor);
+      }
+    }
+  };
+  const onTouchEnd = (raw: unknown) => {
+    const evt = raw as TouchEventLike;
+    if (!evt.touches || evt.touches.length < 2) {
+      lastPinchDist = 0;
+    }
+  };
+
   el.addEventListener("wheel", onWheel, { passive: false });
   el.addEventListener("gesturestart", onGestureStart, { passive: false });
   el.addEventListener("gesturechange", onGestureChange, { passive: false });
+  el.addEventListener("touchstart", onTouchStart, { passive: true });
+  el.addEventListener("touchmove", onTouchMove, { passive: false });
+  el.addEventListener("touchend", onTouchEnd, { passive: true });
+  el.addEventListener("touchcancel", onTouchEnd, { passive: true });
 
   return () => {
     el.removeEventListener?.("wheel", onWheel);
     el.removeEventListener?.("gesturestart", onGestureStart);
     el.removeEventListener?.("gesturechange", onGestureChange);
+    el.removeEventListener?.("touchstart", onTouchStart);
+    el.removeEventListener?.("touchmove", onTouchMove);
+    el.removeEventListener?.("touchend", onTouchEnd);
+    el.removeEventListener?.("touchcancel", onTouchEnd);
   };
 }
 
@@ -200,6 +305,7 @@ export interface WebMarqueeHandlers {
   onStart: (x: number, y: number, shiftKey: boolean) => void;
   onMove: (x: number, y: number) => void;
   onEnd: (x: number, y: number, shiftKey: boolean) => void;
+  onTouchTap?: (x: number, y: number) => void;
 }
 
 function isInsideInteractiveHitbox(target: DomElementLike | null | undefined, stopAt: DomElementLike): boolean {
@@ -218,8 +324,9 @@ function isInsideInteractiveHitbox(target: DomElementLike | null | undefined, st
 }
 
 /**
- * Attach rock-solid native DOM mouse/pointer marquee selection on Web/Electron.
- * Works whether you start dragging inside empty PDF space OR from the margin outside the PDF!
+ * Attach rock-solid native DOM mouse/pen marquee selection on Web/Electron.
+ * For touch pointers (`pointerType === "touch"`), never hijack 1-finger scrolling —
+ * instead let the viewport scroll natively and fire `onTouchTap` only for clean stationary taps!
  */
 export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHandlers): () => void {
   if (Platform.OS !== "web" || typeof window === "undefined" || !viewportNode || typeof viewportNode !== "object") {
@@ -232,6 +339,7 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
 
   let active = false;
   let shiftHeld = false;
+  let touchStart: { clientX: number; clientY: number; pointerId?: number; moved: boolean } | null = null;
 
   const toCanvasXY = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const cNode = handlers.getCanvasNode() as DomElementLike | null;
@@ -245,6 +353,13 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
     if (evt.button !== undefined && evt.button !== 0) return;
     if (handlers.isBlocked?.()) return;
     if (isInsideInteractiveHitbox(evt.target, vp)) return;
+
+    // On touchscreens, let 1-finger drags scroll the PDF natively instead of drawing marquee rectangles
+    if (evt.pointerType === "touch") {
+      touchStart = { clientX: evt.clientX, clientY: evt.clientY, pointerId: evt.pointerId, moved: false };
+      return;
+    }
+
     const pt = toCanvasXY(evt.clientX, evt.clientY);
     if (!pt) return;
     active = true;
@@ -253,12 +368,18 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
   };
 
   const onPointerMove = (raw: unknown) => {
+    const evt = raw as PointerEventLike;
+    if (touchStart && evt.pointerId === touchStart.pointerId) {
+      if (Math.hypot(evt.clientX - touchStart.clientX, evt.clientY - touchStart.clientY) > 10) {
+        touchStart.moved = true;
+      }
+      return;
+    }
     if (!active) return;
     if (handlers.isBlocked?.()) {
       active = false;
       return;
     }
-    const evt = raw as PointerEventLike;
     const pt = toCanvasXY(evt.clientX, evt.clientY);
     if (!pt) return;
     evt.preventDefault();
@@ -266,9 +387,21 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
   };
 
   const onPointerUp = (raw: unknown) => {
+    const evt = raw as PointerEventLike;
+    if (touchStart && evt.pointerId === touchStart.pointerId) {
+      const wasTap = !touchStart.moved;
+      touchStart = null;
+      if (wasTap) {
+        const pt = toCanvasXY(evt.clientX, evt.clientY);
+        if (pt) {
+          if (handlers.onTouchTap) handlers.onTouchTap(pt.x, pt.y);
+          else handlers.onEnd(pt.x, pt.y, false);
+        }
+      }
+      return;
+    }
     if (!active) return;
     active = false;
-    const evt = raw as PointerEventLike;
     const pt = toCanvasXY(evt.clientX, evt.clientY);
     if (!pt) return;
     handlers.onEnd(pt.x, pt.y, shiftHeld);
@@ -305,10 +438,10 @@ export interface KeyboardShortcutHandlers {
 }
 
 /**
- * Listen for macOS & cross-platform keyboard shortcuts:
+ * Listen for macOS, Windows, and Linux keyboard shortcuts:
  * - Cmd/Ctrl+Z (Undo), Shift+Cmd/Ctrl+Z or Cmd/Ctrl+Y (Redo)
  * - Cmd/Ctrl+S (Save), Shift+Cmd/Ctrl+S (Save As)
- * - Cmd/Ctrl+= / - / 0 (Zoom in / out / reset)
+ * - Cmd/Ctrl+= / + / - / 0 (Zoom in / out / reset, incl. Numpad)
  * - Arrow keys (2 pt nudge, Shift+Arrow = 10 pt), Delete/Backspace, Escape
  */
 export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () => void {
@@ -349,17 +482,17 @@ export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () 
         else handlers.onSave();
         return;
       }
-      if (evt.key === "=" || evt.key === "+") {
+      if (evt.key === "=" || evt.key === "+" || evt.code === "NumpadAdd") {
         evt.preventDefault();
         handlers.onZoomIn();
         return;
       }
-      if (evt.key === "-") {
+      if (evt.key === "-" || evt.code === "NumpadSubtract") {
         evt.preventDefault();
         handlers.onZoomOut();
         return;
       }
-      if (evt.key === "0") {
+      if (evt.key === "0" || evt.code === "Numpad0") {
         evt.preventDefault();
         handlers.onZoomReset();
         return;

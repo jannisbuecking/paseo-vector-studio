@@ -32,6 +32,8 @@ import {
   attachKeyboardShortcuts,
   attachTrackpadGestures,
   attachWebHover,
+  formatShortcutLabel,
+  getPlatformInfo,
   setWebCursor,
   setWebScrollLocked,
   setWebTitle,
@@ -399,7 +401,10 @@ function ToolbarIconBtn({
         accessibilityRole="button"
         accessibilityLabel={tooltip}
         disabled={disabled}
-        onPress={onPress}
+        onPress={() => {
+          setHovered(false);
+          onPress();
+        }}
         style={style}
       >
         {children}
@@ -442,7 +447,7 @@ export function FigureEditorView({
 }: FigureEditorViewProps) {
   const toast = useToast();
   const paseo = usePaseo();
-  const { width: winWidth } = useWindowDimensions();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
 
   const inspectRpc = useRpc(inspectFigureRpc);
   const previewRpc = useRpc(previewFigureRpc);
@@ -461,11 +466,13 @@ export function FigureEditorView({
     const norm = hex.trim().toLowerCase();
     setCustomColors((prev) => (prev.includes(norm) ? prev : [...prev.slice(-11), norm]));
   }, []);
+  const platformInfo = useMemo(() => getPlatformInfo(), []);
   const [canvasViewportNode, setCanvasViewportNode] = useState<unknown>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !layout.compact && winWidth >= 900);
   const [sidebarWidth, setSidebarWidth] = useState(320);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const addSeqRef = useRef(0);
 
   const sidebarResizeStartRef = useRef(320);
   const sidebarWidthRef = useRef(sidebarWidth);
@@ -530,9 +537,14 @@ export function FigureEditorView({
   const [inspectorTab, setInspectorTab] = useState<"selected" | "edits" | "elements">("selected");
   const [canvasDragging, setCanvasDragging] = useState(false);
 
-  // Live vector preview state
-  const [previewUri, setPreviewUri] = useState<string | null>(null);
-  const [previewBase64, setPreviewBase64] = useState<string | null>(null);
+  // Live vector preview state (tracks exact renderedOps atomically with imageUri so optimistic drag/edit overlays swap with 0 flicker!)
+  const [previewState, setPreviewState] = useState<{
+    uri: string;
+    base64: string;
+    renderedOps: EditOperation[];
+  } | null>(null);
+  const previewUri = previewState?.uri ?? null;
+  const previewBase64 = previewState?.base64 ?? null;
   const [previewPending, setPreviewPending] = useState(false);
   const previewSeqRef = useRef(0);
 
@@ -574,10 +586,10 @@ export function FigureEditorView({
     setHistory({ past: [], present: fig.savedOperations ?? [], future: [] });
     setCustomRegions([]);
     setSelections([]);
+    setInlineEditTarget(null);
     setLastMarqueeBbox(null);
     setDirty(false);
-    setPreviewUri(null);
-    setPreviewBase64(null);
+    setPreviewState(null);
     if (wasSameFile) {
       toast.show("Figure updated on disk — loaded fresh version.", { variant: "info" });
     }
@@ -591,24 +603,24 @@ export function FigureEditorView({
     setWebScrollLocked(canvasViewportNode, canvasDragging);
   }, [canvasViewportNode, canvasDragging]);
 
-  // Debounced live vector preview via PyMuPDF (also dynamically re-renders at higher DPI when zoomed in!)
+  // Fast debounced live vector preview via PyMuPDF (cached doc+fonts; 45ms edit debounce + 0ms optimistic canvas layer!)
   useEffect(() => {
     if (!fig) return;
     if (operations.length === 0 && renderDpi <= 220) {
-      setPreviewUri(null);
-      setPreviewBase64(null);
+      previewSeqRef.current++;
+      setPreviewState(null);
       setPreviewPending(false);
       return;
     }
     const seq = ++previewSeqRef.current;
+    const opsSnapshot = operations;
     setPreviewPending(true);
-    const delay = operations.length === 0 ? 260 : 180;
+    const delay = operations.length === 0 ? 140 : 45;
     const timer = setTimeout(() => {
-      void previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: renderDpi, operations })
+      void previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: renderDpi, operations: opsSnapshot })
         .then((res) => {
           if (previewSeqRef.current !== seq) return;
-          setPreviewUri(res.imageDataUri);
-          setPreviewBase64(res.imageBase64);
+          setPreviewState({ uri: res.imageDataUri, base64: res.imageBase64, renderedOps: opsSnapshot });
           setPreviewPending(false);
         })
         .catch((err) => {
@@ -764,17 +776,16 @@ export function FigureEditorView({
 
   const handleMoveText = useCallback(
     (id: string, dxDelta: number, dyDelta: number) => {
-      const textEl = fig?.texts.find((t) => t.id === id);
-      if (!textEl) return;
-      const existing = operations.find((op) => op.id === id && op.kind === "edit_text");
-      const curDx = existing && existing.kind === "edit_text" ? existing.dx : 0;
-      const curDy = existing && existing.kind === "edit_text" ? existing.dy : 0;
-      upsertTextEdit(textEl, {
-        dx: Math.round((curDx + dxDelta) * 10) / 10,
-        dy: Math.round((curDy + dyDelta) * 10) / 10,
-      });
+      if (!fig) return;
+      commitOps((prev) =>
+        applyItemDeltas(prev, [{ item: { kind: "text", id }, dx: dxDelta, dy: dyDelta }], {
+          texts: fig.texts,
+          regions: [],
+          defaultAlignFor,
+        }),
+      );
     },
-    [fig, operations, upsertTextEdit],
+    [fig, defaultAlignFor, commitOps],
   );
 
   const handleMoveAddedText = useCallback(
@@ -796,7 +807,7 @@ export function FigureEditorView({
 
   const handleAddTextAt = useCallback(
     (xPt: number, yPt: number) => {
-      const id = `add_${Date.now().toString(36)}`;
+      const id = `add_${Date.now().toString(36)}_${++addSeqRef.current}`;
       commitOps((prev) => [
         ...prev,
         {
@@ -866,15 +877,16 @@ export function FigureEditorView({
 
   const handleMoveRegion = useCallback(
     (reg: RegionCandidate, dxDelta: number, dyDelta: number) => {
-      const existing = operations.find((op) => op.id === reg.id && op.kind === "move_region");
-      const curDx = existing && existing.kind === "move_region" ? existing.dx : 0;
-      const curDy = existing && existing.kind === "move_region" ? existing.dy : 0;
-      upsertRegionEdit(reg, {
-        dx: Math.round((curDx + dxDelta) * 10) / 10,
-        dy: Math.round((curDy + dyDelta) * 10) / 10,
-      });
+      if (!fig) return;
+      commitOps((prev) =>
+        applyItemDeltas(prev, [{ item: { kind: "region", id: reg.id }, dx: dxDelta, dy: dyDelta }], {
+          texts: fig.texts,
+          regions: [reg],
+          defaultAlignFor,
+        }),
+      );
     },
-    [operations, upsertRegionEdit],
+    [fig, defaultAlignFor, commitOps],
   );
 
   const toggleDeleteRegion = useCallback(
@@ -1460,10 +1472,19 @@ export function FigureEditorView({
   }, [fig]);
 
   const isWide = !layout.compact && winWidth >= 900;
+  const isCompact = layout.compact || winWidth < 600;
+  const isTouch = platformInfo.isTouchDevice || isCompact;
   const sidebarReserve = isWide && sidebarOpen ? sidebarWidth + 90 : 60;
-  const baseCanvasWidth = isWide ? Math.min(960, Math.max(360, winWidth - sidebarReserve)) : Math.max(300, winWidth - 36);
+  const baseCanvasWidth = isWide ? Math.min(960, Math.max(360, winWidth - sidebarReserve)) : Math.max(260, winWidth - 28);
   const displayWidth = Math.round(baseCanvasWidth * zoom);
   const displayHeight = fig ? Math.round(displayWidth * (fig.heightPt / Math.max(1, fig.widthPt))) : 400;
+
+  const handleZoomFactor = useCallback((factor: number) => {
+    setZoom((prev) => {
+      const next = Math.max(0.4, Math.min(3.5, prev * factor));
+      return Math.round(next * 100) / 100;
+    });
+  }, []);
 
   const pill = (active: boolean, tone?: "accent" | "danger" | "success") => ({
     paddingHorizontal: 9,
@@ -1530,6 +1551,7 @@ export function FigureEditorView({
   }
 
   const activeImageUri = previewUri ?? fig.imageDataUri;
+  const renderedOperations = previewState ? previewState.renderedOps : [];
   const activeTextAlign: TextAlign =
     selectedTextOp?.kind === "edit_text"
       ? (selectedTextOp.align ?? (selectedText ? defaultAlignFor(selectedText) : "left"))
@@ -1546,9 +1568,9 @@ export function FigureEditorView({
             flexWrap: "wrap",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
+            gap: isCompact ? 5 : 8,
+            paddingHorizontal: isCompact ? 8 : 12,
+            paddingVertical: isCompact ? 6 : 8,
             borderBottomWidth: 1,
             borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface1,
@@ -1556,13 +1578,13 @@ export function FigureEditorView({
           }}
         >
           {/* Left: Navigation & File title */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: isCompact ? 5 : 8, flexShrink: 1 }}>
             {onBack && (
               <Pressable style={pill(false)} onPress={onBack}>
-                <Text style={pillText(false)}>← PDFs</Text>
+                <Text style={pillText(false)}>{isCompact ? "←" : "← PDFs"}</Text>
               </Pressable>
             )}
-            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", maxWidth: 190 }}>
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: isCompact ? 12 : 13, fontWeight: "700", maxWidth: isCompact ? 120 : 190 }}>
               {basenameOf(path)}
             </Text>
             {fig.pageCount > 1 && (
@@ -1585,25 +1607,32 @@ export function FigureEditorView({
           </View>
 
           {/* Center: Outlines & Zoom */}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
             <Pressable style={pill(showOutlines)} onPress={() => setShowOutlines((v) => !v)}>
-              <Text style={pillText(showOutlines)}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text>
+              <Text style={pillText(showOutlines)}>
+                {isCompact ? (showOutlines ? "Boxes" : "Boxes") : showOutlines ? "Outlines On" : "Outlines Off"}
+              </Text>
             </Pressable>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
               <ToolbarIconBtn
-                tooltip="Zoom out (⌘−)"
+                tooltip={formatShortcutLabel("Zoom out", "⌘−", "Ctrl+−")}
                 style={pill(false)}
                 theme={theme}
                 onPress={() => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100))}
               >
                 <Text style={pillText(false)}>−</Text>
               </ToolbarIconBtn>
-              <ToolbarIconBtn tooltip="Reset zoom (⌘0)" style={pill(false)} theme={theme} onPress={() => setZoom(1.0)}>
+              <ToolbarIconBtn
+                tooltip={formatShortcutLabel("Reset zoom", "⌘0", "Ctrl+0")}
+                style={pill(false)}
+                theme={theme}
+                onPress={() => setZoom(1.0)}
+              >
                 <Text style={pillText(false)}>{Math.round(zoom * 100)}%</Text>
               </ToolbarIconBtn>
               <ToolbarIconBtn
-                tooltip="Zoom in (⌘+)"
+                tooltip={formatShortcutLabel("Zoom in", "⌘+", "Ctrl++")}
                 style={pill(false)}
                 theme={theme}
                 onPress={() => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100))}
@@ -1614,9 +1643,9 @@ export function FigureEditorView({
           </View>
 
           {/* Right: Undo/Redo, Reload, Save & Save As, Sync to Code, Help, and Moving Paseo Sidebar Toggle */}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: isCompact ? 4 : 6 }}>
             <ToolbarIconBtn
-              tooltip="Undo (⌘Z)"
+              tooltip={formatShortcutLabel("Undo", "⌘Z", "Ctrl+Z")}
               disabled={!undoStack.length}
               style={[pill(false), { paddingHorizontal: 7, opacity: undoStack.length ? 1 : 0.35 }]}
               theme={theme}
@@ -1625,7 +1654,7 @@ export function FigureEditorView({
               <Icon name="Undo2" size={15} color={theme.colors.foreground} />
             </ToolbarIconBtn>
             <ToolbarIconBtn
-              tooltip="Redo (⇧⌘Z)"
+              tooltip={formatShortcutLabel("Redo", "⇧⌘Z", "Ctrl+Shift+Z")}
               disabled={!redoStack.length}
               style={[pill(false), { paddingHorizontal: 7, opacity: redoStack.length ? 1 : 0.35 }]}
               theme={theme}
@@ -1642,7 +1671,7 @@ export function FigureEditorView({
               <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
             </ToolbarIconBtn>
             <ToolbarIconBtn
-              tooltip="Save PDF (⌘S)"
+              tooltip={formatShortcutLabel("Save PDF", "⌘S", "Ctrl+S")}
               disabled={saving}
               style={[pill(false, dirty ? "success" : undefined), { paddingHorizontal: 7, opacity: saving ? 0.5 : 1 }]}
               theme={theme}
@@ -1651,21 +1680,21 @@ export function FigureEditorView({
               <Icon name="Save" size={15} color={dirty ? "#059669" : theme.colors.foreground} />
             </ToolbarIconBtn>
             <ToolbarIconBtn
-              tooltip="Save As (⇧⌘S)"
+              tooltip={formatShortcutLabel("Save As", "⇧⌘S", "Ctrl+Shift+S")}
               disabled={saving}
               style={[pill(false), { paddingHorizontal: 7, flexDirection: "row", alignItems: "center", gap: 4, opacity: saving ? 0.5 : 1 }]}
               theme={theme}
               onPress={openSaveAsModal}
             >
               <Icon name="FileOutput" size={14} color={theme.colors.foreground} />
-              <Text style={pillText(false)}>Save As</Text>
+              {!isCompact && <Text style={pillText(false)}>Save As</Text>}
             </ToolbarIconBtn>
             <Pressable
               style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
               disabled={operations.length === 0}
               onPress={openSyncModal}
             >
-              <Text style={pillText(true)}>Sync to Code ({operations.length})</Text>
+              <Text style={pillText(true)}>{isCompact ? `Sync (${operations.length})` : `Sync to Code (${operations.length})`}</Text>
             </Pressable>
             <ToolbarIconBtn
               tooltip="Help & Shortcuts"
@@ -1695,9 +1724,9 @@ export function FigureEditorView({
           {Platform.OS === "web" ? (
             <View
               style={{
-                padding: 16,
-                minWidth: displayWidth + 32,
-                minHeight: displayHeight + 32,
+                padding: isCompact ? 10 : 16,
+                minWidth: displayWidth + (isCompact ? 20 : 32),
+                minHeight: displayHeight + (isCompact ? 20 : 32),
                 alignItems: "center",
                 justifyContent: "center",
               }}
@@ -1710,14 +1739,17 @@ export function FigureEditorView({
                 displayWidth={displayWidth}
                 displayHeight={displayHeight}
                 showOutlines={showOutlines}
+                isTouch={isTouch}
                 texts={fig.texts}
                 regions={allRegions}
                 operations={operations}
+                renderedOperations={renderedOperations}
                 selections={selections}
                 inlineEditTarget={inlineEditTarget}
                 viewportNode={canvasViewportNode}
                 previewPending={previewPending}
                 onDragActiveChange={setCanvasDragging}
+                onZoomFactor={handleZoomFactor}
                 onSelectItem={handleSelectItem}
                 onStartInlineEdit={handleStartInlineEdit}
                 onInlineTextChange={handleInlineTextChange}
@@ -1733,7 +1765,7 @@ export function FigureEditorView({
               />
             </View>
           ) : (
-            <ScrollView style={{ flex: 1 }} scrollEnabled={!canvasDragging} contentContainerStyle={{ padding: 14, alignItems: "center" }}>
+            <ScrollView style={{ flex: 1 }} scrollEnabled={!canvasDragging} contentContainerStyle={{ padding: 12, alignItems: "center" }}>
               <ScrollView horizontal scrollEnabled={!canvasDragging} contentContainerStyle={{ alignItems: "center" }}>
                 <FigureCanvas
                   theme={theme}
@@ -1743,13 +1775,16 @@ export function FigureEditorView({
                   displayWidth={displayWidth}
                   displayHeight={displayHeight}
                   showOutlines={showOutlines}
+                  isTouch={isTouch}
                   texts={fig.texts}
                   regions={allRegions}
                   operations={operations}
+                  renderedOperations={renderedOperations}
                   selections={selections}
                   inlineEditTarget={inlineEditTarget}
                   previewPending={previewPending}
                   onDragActiveChange={setCanvasDragging}
+                  onZoomFactor={handleZoomFactor}
                   onSelectItem={handleSelectItem}
                   onStartInlineEdit={handleStartInlineEdit}
                   onInlineTextChange={handleInlineTextChange}
@@ -1767,6 +1802,59 @@ export function FigureEditorView({
             </ScrollView>
           )}
         </View>
+
+        {/* Compact Mobile Quick-Action Bar when Inspector drawer is collapsed and an element is selected */}
+        {!isWide && !sidebarOpen && selections.length > 0 && (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              borderTopWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}>
+              {selections.length > 1
+                ? `${selections.length} items selected`
+                : selectedText
+                  ? `"${selectedText.text}"`
+                  : selectedRegion
+                    ? selectedRegion.label
+                    : selectedAddedOp
+                      ? `"${selectedAddedOp.text}"`
+                      : "Selected"}
+            </Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <Pressable
+                style={pill(true)}
+                onPress={() => {
+                  setInspectorTab("selected");
+                  setSidebarOpen(true);
+                }}
+              >
+                <Text style={pillText(true)}>Edit</Text>
+              </Pressable>
+              <Pressable style={pill(false, "danger")} onPress={handleGroupDelete}>
+                <Text style={pillText(false, "danger")}>Delete</Text>
+              </Pressable>
+              <Pressable
+                style={pill(false)}
+                onPress={() => {
+                  setInlineEditTarget(null);
+                  setSelections([]);
+                  setLastMarqueeBbox(null);
+                }}
+              >
+                <Text style={pillText(false)}>✕</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
       </View>
 
       {/* Draggable Sidebar Resize Handle (desktop / wide layout) */}
@@ -1802,7 +1890,7 @@ export function FigureEditorView({
         <View
           style={{
             width: isWide ? sidebarWidth : "100%",
-            height: isWide ? undefined : 280,
+            height: isWide ? undefined : Math.min(320, Math.max(210, Math.round(winHeight * 0.44))),
             borderLeftWidth: 0,
             borderTopWidth: isWide ? 0 : 1,
             borderColor: theme.colors.border,
@@ -2637,7 +2725,8 @@ export function FigureEditorView({
         onOpenChange={setSyncOpen}
       >
         <Modal.Content>
-          <View style={{ gap: 14 }}>
+          <ScrollView style={{ maxHeight: Math.min(540, Math.round(winHeight * 0.72)) }}>
+            <View style={{ gap: 14 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
               Attach your recorded visual edits to the chat message you are writing (without sending), or send them immediately to an agent.
             </Text>
@@ -2790,7 +2879,8 @@ export function FigureEditorView({
                 <Text style={pillText(true)}>{attachingDraft ? "Attaching…" : "Attach to Message"}</Text>
               </Pressable>
             </View>
-          </View>
+            </View>
+          </ScrollView>
         </Modal.Content>
       </Modal>
 
@@ -2802,35 +2892,39 @@ export function FigureEditorView({
         onOpenChange={setHelpOpen}
       >
         <Modal.Content>
-          <View style={{ gap: 10 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Editing on the Canvas</Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click any text</Text> to edit it directly on the figure (Enter to finish, Esc to close).{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click empty space</Text> anywhere on the PDF to add and type a new label right in place.{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Click & drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it.
-            </Text>
+          <ScrollView style={{ maxHeight: 460 }}>
+            <View style={{ gap: 10 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Editing on the Canvas</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap any text</Text> to edit it directly on the figure (Enter to finish, Esc to close).{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap empty space</Text> anywhere on the PDF to add and type a new label right in place.{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it live.
+              </Text>
 
-            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Multi-Select & Alignment</Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag a rectangle</Text> on empty space—or <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift+Click / Cmd+Click</Text>—to select multiple items together.{"\n"}
-              • Drag any selected item to move the whole group, or use the Inspector to align Left / Center / Right / Top / Middle / Bottom or Distribute evenly.
-            </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Multi-Select & Alignment</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag a rectangle</Text> on empty space (desktop) or <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift+Click / {platformInfo.isMac ? "⌘" : "Ctrl"}+Click</Text>—or tap <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>+</Text> in the Elements tab on mobile—to select multiple items together.{"\n"}
+                • Drag any selected item to move the whole group, or use the Inspector to align Left / Center / Right / Top / Middle / Bottom or Distribute evenly.
+              </Text>
 
-            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Keyboard & Trackpad</Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>⌘Z / ⇧⌘Z (or ⌘Y)</Text>: Undo / Redo. <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>⌘S / ⇧⌘S</Text>: Save / Save As.{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Arrow keys (← ↑ ↓ →)</Text>: nudge selected element(s) by 2 pt (<Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift + Arrow</Text> = 10 pt).{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Delete / Backspace</Text>: delete selected element(s). <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Esc</Text>: clear selection.{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Touchpad pinch</Text> (or ⌘+ / ⌘− / ⌘0): zoom in/out at high DPI. <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Two-finger swipe</Text>: scroll horizontally & vertically.
-            </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Keyboard, Trackpad & Touch</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>{platformInfo.isMac ? "⌘Z / ⇧⌘Z (or ⌘Y)" : "Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y)"}</Text>: Undo / Redo.{" "}
+                <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>{platformInfo.isMac ? "⌘S / ⇧⌘S" : "Ctrl+S / Ctrl+Shift+S"}</Text>: Save / Save As.{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Arrow keys (← ↑ ↓ →)</Text>: nudge selected element(s) by 2 pt (<Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift + Arrow</Text> = 10 pt).{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Delete / Backspace</Text>: delete selected element(s). <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Esc</Text>: clear selection.{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Two-finger pinch</Text> (trackpad or touchscreen) or {platformInfo.isMac ? "⌘+ / ⌘− / ⌘0" : "Ctrl++ / Ctrl+− / Ctrl+0"}: zoom in/out at high DPI.{" "}
+                <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Swipe</Text> to pan horizontally & vertically.
+              </Text>
 
-            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Toolbar & Syncing</Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save / Save As</Text>: instant vector PDF export (overwrite automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Reload (↻)</Text>: manually re-read the PDF from disk if an external script updated it.{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Code</Text>: attach your exact edits + target preview PNG to your current chat draft without sending, or send directly to an agent.
-            </Text>
-          </View>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Toolbar & Syncing</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save / Save As</Text>: instant vector PDF export (overwrite automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Reload (↻)</Text>: manually re-read the PDF from disk if an external script updated it.{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Code</Text>: attach your exact edits + target preview PNG to your current chat draft without sending, or send directly to an agent.
+              </Text>
+            </View>
+          </ScrollView>
         </Modal.Content>
       </Modal>
 

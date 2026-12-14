@@ -67,6 +67,9 @@ export default function contribute(server: PluginServerContext) {
     // Use original backup only when our sidecar matches the current file (not regenerated externally by an agent)
     const useBackup = hasBackup && sidecar.isFresh;
     const sourceFile = useBackup ? backup : absPath;
+    if (!existsSync(sourceFile)) {
+      throw new Error(`File not found: ${relPath}`);
+    }
     const srcStat = await stat(sourceFile).catch(() => null);
     const inspected = await worker.call<WorkerInspectResult>("inspect", {
       filePath: sourceFile,
@@ -128,6 +131,9 @@ export default function contribute(server: PluginServerContext) {
     if (customOutputPath && customOutputPath.trim()) {
       let cleaned = customOutputPath.trim();
       if (!cleaned.toLowerCase().endsWith(".pdf")) cleaned += ".pdf";
+      if (cleaned.toLowerCase().endsWith(".orig.pdf")) {
+        throw new Error("Cannot Save As over a reserved .orig.pdf backup file.");
+      }
       const resolved = await resolveWorkspaceFile(root, cleaned);
       await mkdir(dirname(resolved.absPath), { recursive: true });
       targetAbs = resolved.absPath;
@@ -135,6 +141,10 @@ export default function contribute(server: PluginServerContext) {
     } else {
       targetAbs = mode === "copy" || isSvg ? editedCopyPathFor(absPath) : absPath;
       isOverwrite = mode === "overwrite" && !isSvg;
+    }
+
+    if (!existsSync(sourceFile)) {
+      throw new Error(`Source file not found: ${relPath}`);
     }
 
     // Merge all pages' saved edits with the current page's edits so multi-page PDFs never lose edits on other pages!
@@ -149,6 +159,7 @@ export default function contribute(server: PluginServerContext) {
       filePath: sourceFile,
       outputPath: targetAbs,
       backupPath: isOverwrite ? backup : null,
+      refreshBackup: isOverwrite && !hasFreshBackup,
       pageIndex,
       operations,
       pagesOperations: mergedPages,

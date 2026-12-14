@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
+from functools import lru_cache
 import json
 import math
 import os
@@ -14,6 +16,74 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf
+
+_MAX_CACHED_DOCS = 4
+_MAX_CACHED_FONT_PAGES = 12
+_DOC_CACHE: OrderedDict[tuple[str, int, int], pymupdf.Document] = OrderedDict()
+_FONT_CACHE: OrderedDict[tuple[str, int, int, int], list[tuple[str, pymupdf.Font]]] = OrderedDict()
+
+
+def _file_cache_key(file_path: str) -> tuple[str, int, int]:
+    abs_path = os.path.abspath(file_path)
+    st = os.stat(abs_path)
+    return (abs_path, st.st_mtime_ns, st.st_size)
+
+
+def _invalidate_cache_for(file_path: str) -> None:
+    abs_path = os.path.abspath(file_path)
+    for k in [key for key in _DOC_CACHE if key[0] == abs_path]:
+        doc = _DOC_CACHE.pop(k, None)
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+    for k in [key for key in _FONT_CACHE if key[0] == abs_path]:
+        _FONT_CACHE.pop(k, None)
+
+
+def get_cached_pdf(file_path: str) -> tuple[pymupdf.Document, tuple[str, int, int]]:
+    key = _file_cache_key(file_path)
+    cached = _DOC_CACHE.get(key)
+    if cached is not None and not cached.is_closed:
+        _DOC_CACHE.move_to_end(key)
+        return cached, key
+
+    # Evict stale versions of the same file path before opening the updated file
+    _invalidate_cache_for(file_path)
+    doc = open_as_pdf(file_path)
+    if getattr(doc, "needs_pass", False):
+        doc.close()
+        raise ValueError("This PDF is password-protected and cannot be edited.")
+    if len(doc) == 0:
+        doc.close()
+        raise ValueError("Document has no pages")
+
+    _DOC_CACHE[key] = doc
+    while len(_DOC_CACHE) > _MAX_CACHED_DOCS:
+        _, evicted = _DOC_CACHE.popitem(last=False)
+        try:
+            evicted.close()
+        except Exception:
+            pass
+    return doc, key
+
+
+def get_cached_embedded_fonts(
+    src_doc: pymupdf.Document,
+    doc_key: tuple[str, int, int],
+    page_index: int,
+) -> list[tuple[str, pymupdf.Font]]:
+    fkey = (doc_key[0], doc_key[1], doc_key[2], page_index)
+    cached = _FONT_CACHE.get(fkey)
+    if cached is not None:
+        _FONT_CACHE.move_to_end(fkey)
+        return cached
+    fonts = extract_page_embedded_fonts(src_doc, page_index)
+    _FONT_CACHE[fkey] = fonts
+    while len(_FONT_CACHE) > _MAX_CACHED_FONT_PAGES:
+        _FONT_CACHE.popitem(last=False)
+    return fonts
 
 
 def rgb_int_to_hex(color_int: int) -> str:
@@ -54,6 +124,9 @@ def open_as_pdf(file_path: str) -> pymupdf.Document:
         pdf_bytes = raw_doc.convert_to_pdf()
         raw_doc.close()
         return pymupdf.open("pdf", pdf_bytes)
+    # Read into memory so cached documents never hold OS file locks (critical on Windows when scripts re-render PDFs!)
+    if p.stat().st_size <= 100 * 1024 * 1024:
+        return pymupdf.open("pdf", p.read_bytes())
     return pymupdf.open(file_path)
 
 
@@ -501,6 +574,7 @@ def _select_embedded_candidates(
     return [fobj for _, fobj in scored]
 
 
+@lru_cache(maxsize=8)
 def _choose_font_pair(bold: bool, italic: bool) -> tuple[pymupdf.Font, pymupdf.Font, pymupdf.Font]:
     if bold and italic:
         primary_code = "notosbi"
@@ -587,8 +661,17 @@ def draw_unicode_text(
     primary, fallback, mono = _choose_font_pair(bold, italic)
     runs = _split_font_runs(text, embedded_candidates or [], primary, fallback, mono)
     rgb = hex_to_rgb_tuple(color_hex)
-    tw = pymupdf.TextWriter(page.rect, color=rgb)
-    pos = pymupdf.Point(origin[0], origin[1])
+    pr = page.rect
+    ox, oy = float(origin[0]), float(origin[1])
+    # Prevent horizontal text from getting silently clipped off the page edges (e.g. centered/long renames near margins)
+    if abs(angle) <= 0.5:
+        total_w = sum(f.text_length(rt, fontsize=fontsize) for f, rt in runs)
+        max_x = max(pr.x0 + 1.0, pr.x1 - total_w - 1.0)
+        ox = max(pr.x0 + 1.0, min(ox, max_x))
+        oy = max(pr.y0 + fontsize * 0.85, min(oy, pr.y1 - 1.0))
+
+    tw = pymupdf.TextWriter(pr, color=rgb)
+    pos = pymupdf.Point(ox, oy)
 
     cur_pos = pos
     for font_obj, run_text in runs:
@@ -605,11 +688,14 @@ def draw_unicode_text(
 def apply_operations_to_page(
     src_doc: pymupdf.Document,
     dst_doc: pymupdf.Document,
-    page_index: int,
+    src_page_index: int,
     operations: list[dict[str, Any]],
+    dst_page_index: int | None = None,
+    embedded_fonts: list[tuple[str, pymupdf.Font]] | None = None,
 ) -> None:
-    """Apply graphic/region and text edits losslessly on dst_doc[page_index], sourcing clips from untouched src_doc."""
-    page = dst_doc[page_index]
+    """Apply graphic/region and text edits losslessly on dst_doc[dst_page_index], sourcing clips from untouched src_doc."""
+    target_idx = src_page_index if dst_page_index is None else dst_page_index
+    page = dst_doc[target_idx]
 
     region_deletes = [op for op in operations if op.get("kind") == "delete_region"]
     region_moves = [op for op in operations if op.get("kind") == "move_region"]
@@ -695,7 +781,7 @@ def apply_operations_to_page(
                     width=0.6 if stroke else 0.0,
                 )
             else:
-                page.show_pdf_page(dst_rect, src_doc, page_index, clip=src_rect)
+                page.show_pdf_page(dst_rect, src_doc, src_page_index, clip=src_rect)
 
     # 2. Text deletions and edits (redact ONLY text, preserving ALL underlying plot lines & images!)
     if text_deletes or text_edits:
@@ -710,7 +796,8 @@ def apply_operations_to_page(
         )
 
     # 3. Draw edited text & newly added text using exact embedded PDF fonts first (preserves original appearance!)
-    embedded_fonts = extract_page_embedded_fonts(src_doc, page_index) if (text_edits or text_adds) else []
+    if embedded_fonts is None:
+        embedded_fonts = extract_page_embedded_fonts(src_doc, src_page_index) if (text_edits or text_adds) else []
 
     for op in text_edits:
         new_text = str(op.get("newText", ""))
@@ -792,30 +879,27 @@ def handle_inspect(req: dict[str, Any]) -> dict[str, Any]:
     page_index = int(req.get("pageIndex", 0))
     dpi = int(req.get("dpi", 150))
 
-    doc = open_as_pdf(file_path)
-    try:
-        page_count = len(doc)
-        if page_count == 0:
-            raise ValueError("Document has no pages")
-        page_index = max(0, min(page_index, page_count - 1))
-        page = doc[page_index]
-        pr = page.rect
-        b64, px_w, px_h, scale, pix = render_page_png_base64(page, dpi=dpi)
-        texts = extract_text_elements(page, pix, scale)
-        regions = extract_graphic_elements(page, texts, pix, scale)
-        return {
-            "pageCount": page_count,
-            "pageIndex": page_index,
-            "widthPt": round(pr.width, 2),
-            "heightPt": round(pr.height, 2),
-            "imageWidth": px_w,
-            "imageHeight": px_h,
-            "imageDataUri": f"data:image/png;base64,{b64}",
-            "texts": texts,
-            "regions": regions,
-        }
-    finally:
-        doc.close()
+    doc, doc_key = get_cached_pdf(file_path)
+    page_count = len(doc)
+    page_index = max(0, min(page_index, page_count - 1))
+    page = doc[page_index]
+    pr = page.rect
+    b64, px_w, px_h, scale, pix = render_page_png_base64(page, dpi=dpi)
+    texts = extract_text_elements(page, pix, scale)
+    regions = extract_graphic_elements(page, texts, pix, scale)
+    # Warm embedded font cache in background of inspect so the very first edit preview is instant!
+    get_cached_embedded_fonts(doc, doc_key, page_index)
+    return {
+        "pageCount": page_count,
+        "pageIndex": page_index,
+        "widthPt": round(pr.width, 2),
+        "heightPt": round(pr.height, 2),
+        "imageWidth": px_w,
+        "imageHeight": px_h,
+        "imageDataUri": f"data:image/png;base64,{b64}",
+        "texts": texts,
+        "regions": regions,
+    }
 
 
 def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
@@ -824,13 +908,33 @@ def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
     dpi = int(req.get("dpi", 150))
     operations = req.get("operations", [])
 
-    src_doc = open_as_pdf(file_path)
+    src_doc, doc_key = get_cached_pdf(file_path)
+    page_index = max(0, min(page_index, len(src_doc) - 1))
+
+    # Fast path: zoom-only high-DPI re-render with no edits skips cloning PDF pages completely!
+    if not operations:
+        b64, px_w, px_h, _, _ = render_page_png_base64(src_doc[page_index], dpi=dpi)
+        return {
+            "imageWidth": px_w,
+            "imageHeight": px_h,
+            "imageDataUri": f"data:image/png;base64,{b64}",
+            "imageBase64": b64,
+        }
+
+    # Copy ONLY the single target page (huge speedup on multi-page PDFs!)
     dst_doc = pymupdf.open()
     try:
-        dst_doc.insert_pdf(src_doc)
-        page_index = max(0, min(page_index, len(dst_doc) - 1))
-        apply_operations_to_page(src_doc, dst_doc, page_index, operations)
-        b64, px_w, px_h, _, _ = render_page_png_base64(dst_doc[page_index], dpi=dpi)
+        dst_doc.insert_pdf(src_doc, from_page=page_index, to_page=page_index)
+        emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, page_index)
+        apply_operations_to_page(
+            src_doc,
+            dst_doc,
+            src_page_index=page_index,
+            operations=operations,
+            dst_page_index=0,
+            embedded_fonts=emb_fonts,
+        )
+        b64, px_w, px_h, _, _ = render_page_png_base64(dst_doc[0], dpi=dpi)
         return {
             "imageWidth": px_w,
             "imageHeight": px_h,
@@ -839,13 +943,13 @@ def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
         }
     finally:
         dst_doc.close()
-        src_doc.close()
 
 
 def handle_save(req: dict[str, Any]) -> dict[str, Any]:
     file_path = req["filePath"]
     output_path = req["outputPath"]
     backup_path = req.get("backupPath")
+    refresh_backup = bool(req.get("refreshBackup", False))
     page_index = int(req.get("pageIndex", 0))
     operations = req.get("operations", [])
     # Multi-page support: accept optional map of { pageIndexStr: operations[] } so saving page 2 preserves page 1!
@@ -853,12 +957,14 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
 
     created_backup = False
     if backup_path and os.path.abspath(file_path) == os.path.abspath(output_path):
-        if not os.path.exists(backup_path):
+        if refresh_backup or not os.path.exists(backup_path):
             shutil.copy2(file_path, backup_path)
             created_backup = True
+            _invalidate_cache_for(backup_path)
 
-    src_doc = open_as_pdf(file_path)
+    src_doc, doc_key = get_cached_pdf(file_path)
     dst_doc = pymupdf.open()
+    tmp_out = f"{output_path}.figedit.{os.getpid()}.tmp"
     try:
         dst_doc.insert_pdf(src_doc)
         total_pages = len(dst_doc)
@@ -869,16 +975,39 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
                 except ValueError:
                     continue
                 if 0 <= pidx < total_pages and isinstance(ops, list) and ops:
-                    apply_operations_to_page(src_doc, dst_doc, pidx, ops)
+                    emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, pidx)
+                    apply_operations_to_page(
+                        src_doc,
+                        dst_doc,
+                        src_page_index=pidx,
+                        operations=ops,
+                        dst_page_index=pidx,
+                        embedded_fonts=emb_fonts,
+                    )
         else:
             pidx = max(0, min(page_index, total_pages - 1))
-            apply_operations_to_page(src_doc, dst_doc, pidx, operations)
-        tmp_out = f"{output_path}.figedit.tmp"
+            emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, pidx)
+            apply_operations_to_page(
+                src_doc,
+                dst_doc,
+                src_page_index=pidx,
+                operations=operations,
+                dst_page_index=pidx,
+                embedded_fonts=emb_fonts,
+            )
         dst_doc.save(tmp_out, garbage=3, deflate=True)
+    except Exception:
+        try:
+            if os.path.exists(tmp_out):
+                os.unlink(tmp_out)
+        except Exception:
+            pass
+        raise
     finally:
         dst_doc.close()
-        src_doc.close()
 
+    # Evict cached handle to output_path BEFORE os.replace (critical on Windows where open files cannot be replaced!)
+    _invalidate_cache_for(output_path)
     os.replace(tmp_out, output_path)
     return {
         "savedPath": output_path,
