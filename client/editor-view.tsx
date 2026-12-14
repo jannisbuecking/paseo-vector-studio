@@ -1,0 +1,2580 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, PanResponder, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
+import type { PluginHostProps, PluginTab } from "@getpaseo/plugin/client";
+import { useComposers, usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { Icon, Modal, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
+import {
+  findSourcesRpc,
+  inspectFigureRpc,
+  previewFigureRpc,
+  revertFigureRpc,
+  saveFigureRpc,
+  savePreviewPngRpc,
+  type BBox,
+  type EditOperation,
+  type RegionCandidate,
+  type SourceMatch,
+  type TextAlign,
+  type TextElement,
+} from "../shared/contracts";
+import { buildAgentSyncPrompt, summarizeOperation } from "../shared/prompt-builder";
+import {
+  agentStatusLabel,
+  pickDefaultRecipient,
+  sendEditsToAgent,
+  workspaceRecipients,
+  type SyncAgentsApi,
+  type WorkspaceAgentInfo,
+} from "./agent-sync";
+import { FigureCanvas, selectionKey, type EditorTool, type SelectionItem } from "./canvas";
+import { attachKeyboardShortcuts, attachTrackpadGestures, setWebScrollLocked } from "./web-gestures";
+import {
+  applyGroupDelete,
+  applyItemDeltas,
+  computeAlignDeltas,
+  computeCenterGroupOnPageDeltas,
+  computeDistributeDeltas,
+  currentBBoxOf,
+  describeSelectionItem,
+  type GroupAlignMode,
+  type GroupContext,
+  type GroupDistributeAxis,
+} from "./group-ops";
+
+export const FIGURE_ATTACHMENT_SOURCE_ID = "figure-edits";
+
+const DEFAULT_COLOR_SWATCHES = ["#111111", "#3c5488", "#00a087", "#e64b35", "#e69f00", "#8491b4", "#666666"] as const;
+
+function ColorPickerRow({
+  label,
+  activeColor,
+  documentColors,
+  theme,
+  onSelect,
+}: {
+  label: string;
+  activeColor: string;
+  documentColors: readonly string[];
+  theme: PluginHostProps["theme"];
+  onSelect: (hex: string) => void;
+}) {
+  const [hexDraft, setHexDraft] = useState(activeColor || "#111111");
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setHexDraft(activeColor || "#111111");
+  }, [activeColor, focused]);
+
+  const swatches = useMemo(() => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const c of [...documentColors, ...DEFAULT_COLOR_SWATCHES]) {
+      const norm = c.trim().toLowerCase();
+      if (!/^#[0-9a-f]{6}$/.test(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+      merged.push(norm);
+      if (merged.length >= 12) break;
+    }
+    return merged;
+  }, [documentColors]);
+
+  const commitHex = () => {
+    setFocused(false);
+    const cleaned = hexDraft.trim().startsWith("#") ? hexDraft.trim() : `#${hexDraft.trim()}`;
+    if (/^#[0-9a-fA-F]{6}$/.test(cleaned)) {
+      onSelect(cleaned.toLowerCase());
+    } else {
+      setHexDraft(activeColor || "#111111");
+    }
+  };
+
+  const normActive = activeColor.toLowerCase();
+
+  return (
+    <View style={{ gap: 5 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        {swatches.map((hex) => (
+          <Pressable
+            key={hex}
+            onPress={() => onSelect(hex)}
+            style={{
+              width: 20,
+              height: 20,
+              borderRadius: 10,
+              backgroundColor: hex,
+              borderWidth: normActive === hex ? 2 : 1,
+              borderColor: normActive === hex ? theme.colors.accent : theme.colors.border,
+            }}
+          />
+        ))}
+        <TextInput
+          value={hexDraft}
+          onFocus={() => setFocused(true)}
+          onChangeText={setHexDraft}
+          onBlur={commitHex}
+          onSubmitEditing={commitHex}
+          placeholder="#3c5488"
+          placeholderTextColor={theme.colors.foregroundMuted}
+          style={{
+            width: 68,
+            color: theme.colors.foreground,
+            backgroundColor: theme.colors.surface0,
+            borderWidth: 1,
+            borderColor: focused ? theme.colors.accent : theme.colors.border,
+            borderRadius: 5,
+            paddingHorizontal: 5,
+            paddingVertical: 2,
+            fontSize: 11,
+            fontFamily: "monospace",
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
+export interface FigureEditorViewProps {
+  workspaceId: string;
+  path: string;
+  theme: PluginHostProps["theme"];
+  layout: PluginHostProps["layout"];
+  revision?: number;
+  tab?: PluginTab;
+  onBack?: () => void;
+  onOpenFullScreen?: () => void;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err ?? "Unknown error");
+}
+
+function basenameOf(p: string): string {
+  const parts = p.split("/");
+  return parts[parts.length - 1] || p;
+}
+
+function elementTypeTitle(t: RegionCandidate["elementType"]): string {
+  switch (t) {
+    case "legend":
+      return "Legend / Box";
+    case "bar":
+      return "Bar";
+    case "shape":
+      return "Shape / Box";
+    case "bracket":
+      return "Bracket / Line";
+    case "error_bar":
+      return "Error Bar";
+    case "curve":
+      return "Data Series Curve";
+    case "axis":
+      return "Axis Line";
+    case "image":
+      return "Embedded Image";
+    default:
+      return "Selected Region";
+  }
+}
+
+function NumericBox({
+  value,
+  min,
+  max,
+  decimals = 1,
+  unit,
+  theme,
+  onCommit,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  decimals?: number;
+  unit: string;
+  theme: PluginHostProps["theme"];
+  onCommit: (next: number) => void;
+}) {
+  const formatted = decimals === 0 ? String(Math.round(value)) : value.toFixed(decimals);
+  const [draft, setDraft] = useState(formatted);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(formatted);
+  }, [formatted, focused]);
+
+  const commit = () => {
+    setFocused(false);
+    const parsed = Number.parseFloat(draft.replace(",", "."));
+    if (!Number.isFinite(parsed)) {
+      setDraft(formatted);
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, parsed));
+    const factor = Math.pow(10, decimals);
+    const rounded = Math.round(clamped * factor) / factor;
+    setDraft(decimals === 0 ? String(Math.round(rounded)) : rounded.toFixed(decimals));
+    if (Math.abs(rounded - value) >= 0.01) {
+      onCommit(rounded);
+    }
+  };
+
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+      <TextInput
+        value={draft}
+        onFocus={() => setFocused(true)}
+        onChangeText={setDraft}
+        onBlur={commit}
+        onSubmitEditing={commit}
+        keyboardType="numeric"
+        selectTextOnFocus
+        style={{
+          width: 48,
+          textAlign: "center",
+          color: theme.colors.foreground,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: focused ? theme.colors.accent : theme.colors.border,
+          borderRadius: 5,
+          paddingHorizontal: 4,
+          paddingVertical: 3,
+          fontSize: 12,
+          fontWeight: "600",
+        }}
+      />
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{unit}</Text>
+    </View>
+  );
+}
+
+export function FigureEditorView({
+  workspaceId,
+  path,
+  theme,
+  layout,
+  revision,
+  tab,
+  onBack,
+  onOpenFullScreen,
+}: FigureEditorViewProps) {
+  const toast = useToast();
+  const paseo = usePaseo();
+  const { width: winWidth } = useWindowDimensions();
+
+  const inspectRpc = useRpc(inspectFigureRpc);
+  const previewRpc = useRpc(previewFigureRpc);
+  const saveRpc = useRpc(saveFigureRpc);
+  const revertRpc = useRpc(revertFigureRpc);
+  const findSources = useRpc(findSourcesRpc);
+  const savePreviewPng = useRpc(savePreviewPngRpc);
+
+  const [pageIndex, setPageIndex] = useState(0);
+  const [tool, setTool] = useState<EditorTool>("select");
+  const [showOutlines, setShowOutlines] = useState(true);
+  const [zoom, setZoom] = useState(1.0);
+  const [nudgeStep, setNudgeStep] = useState<number>(4);
+  const [saveMode, setSaveMode] = useState<"overwrite" | "copy">("overwrite");
+  const [canvasViewportNode, setCanvasViewportNode] = useState<unknown>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(320);
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  const sidebarResizeStartRef = useRef(320);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+
+  const sidebarResizePan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => {
+          sidebarResizeStartRef.current = sidebarWidthRef.current;
+          setResizingSidebar(true);
+        },
+        onPanResponderMove: (_, gs) => {
+          // Dragging divider left (negative dx) makes the right sidebar wider; dragging right makes it narrower
+          const next = Math.max(210, Math.min(560, Math.round(sidebarResizeStartRef.current - gs.dx)));
+          setSidebarWidth(next);
+        },
+        onPanResponderRelease: () => setResizingSidebar(false),
+        onPanResponderTerminate: () => setResizingSidebar(false),
+      }),
+    [],
+  );
+
+  // macOS trackpad pinch-to-zoom & simultaneous 2D horizontal/vertical touchpad scrolling
+  useEffect(() => {
+    if (!canvasViewportNode) return;
+    return attachTrackpadGestures(canvasViewportNode, (factor) => {
+      setZoom((prev) => {
+        const next = Math.max(0.4, Math.min(3.5, prev * factor));
+        return Math.round(next * 100) / 100;
+      });
+    });
+  }, [canvasViewportNode]);
+
+  // Bucketed high-DPI render target so zoomed-in vector figures stay razor-sharp (up to 600 DPI!)
+  const renderDpi = useMemo(() => {
+    const raw = Math.round((220 * Math.max(1, zoom)) / 60) * 60;
+    return Math.max(220, Math.min(600, raw));
+  }, [zoom]);
+
+  // Atomic edit operations + undo/redo history (avoids nested setState in React 19 StrictMode)
+  const [history, setHistory] = useState<{
+    past: EditOperation[][];
+    present: EditOperation[];
+    future: EditOperation[][];
+  }>({ past: [], present: [], future: [] });
+  const operations = history.present;
+  const undoStack = history.past;
+  const redoStack = history.future;
+  const [customRegions, setCustomRegions] = useState<RegionCandidate[]>([]);
+  const [dirty, setDirty] = useState(false);
+
+  const [selections, setSelections] = useState<SelectionItem[]>([]);
+  const [inlineEditTarget, setInlineEditTarget] = useState<{ kind: "text" | "added"; id: string } | null>(null);
+  const [lastMarqueeBbox, setLastMarqueeBbox] = useState<BBox | null>(null);
+  const selection = selections.length === 1 ? selections[0] : null;
+  const selectedKeySet = useMemo(() => new Set(selections.map(selectionKey)), [selections]);
+  const [elementSearch, setElementSearch] = useState("");
+  const [inspectorTab, setInspectorTab] = useState<"selected" | "edits" | "elements">("selected");
+  const [canvasDragging, setCanvasDragging] = useState(false);
+
+  // Live vector preview state
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const [previewBase64, setPreviewBase64] = useState<string | null>(null);
+  const [previewPending, setPreviewPending] = useState(false);
+  const previewSeqRef = useRef(0);
+
+  // Saving / reverting
+  const [saving, setSaving] = useState(false);
+  const [reverting, setReverting] = useState(false);
+
+  // Sync to Code modal state
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [extraNote, setExtraNote] = useState("");
+  const [attachImage, setAttachImage] = useState(true);
+  const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
+  const [sendingToAgent, setSendingToAgent] = useState(false);
+  const [attachingDraft, setAttachingDraft] = useState(false);
+  const [detectedSources, setDetectedSources] = useState<SourceMatch[]>([]);
+  const [findingSources, setFindingSources] = useState(false);
+
+  // Inspect figure page at crisp 220 DPI base (refetches when file changes on disk or tab revision bumps)
+  const inspectQuery = useQuery({
+    queryKey: ["fig-editor.inspect", workspaceId, path, pageIndex, revision ?? 0],
+    queryFn: () => inspectRpc({ workspaceId, path, pageIndex, dpi: 220 }),
+    staleTime: 2_000,
+    refetchOnWindowFocus: true,
+    retry: 1,
+  });
+
+  const fig = inspectQuery.data;
+
+  // Reset operations whenever switching figure, page, OR when the underlying PDF is regenerated on disk!
+  const loadedKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!fig) return;
+    const key = `${workspaceId}:${path}:${fig.pageIndex}:${fig.sourceMtimeMs}`;
+    if (loadedKeyRef.current === key) return;
+    const wasSameFile = loadedKeyRef.current.startsWith(`${workspaceId}:${path}:${fig.pageIndex}:`);
+    loadedKeyRef.current = key;
+    setHistory({ past: [], present: fig.savedOperations ?? [], future: [] });
+    setCustomRegions([]);
+    setSelections([]);
+    setLastMarqueeBbox(null);
+    setDirty(false);
+    setPreviewUri(null);
+    setPreviewBase64(null);
+    if (wasSameFile) {
+      toast.show("Figure updated on disk — loaded fresh version.", { variant: "info" });
+    }
+  }, [fig, workspaceId, path, toast]);
+
+  useEffect(() => {
+    tab?.setModified(dirty);
+  }, [dirty, tab]);
+
+  useEffect(() => {
+    setWebScrollLocked(canvasViewportNode, canvasDragging);
+  }, [canvasViewportNode, canvasDragging]);
+
+  // Debounced live vector preview via PyMuPDF (also dynamically re-renders at higher DPI when zoomed in!)
+  useEffect(() => {
+    if (!fig) return;
+    if (operations.length === 0 && renderDpi <= 220) {
+      setPreviewUri(null);
+      setPreviewBase64(null);
+      setPreviewPending(false);
+      return;
+    }
+    const seq = ++previewSeqRef.current;
+    setPreviewPending(true);
+    const delay = operations.length === 0 ? 260 : 180;
+    const timer = setTimeout(() => {
+      void previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: renderDpi, operations })
+        .then((res) => {
+          if (previewSeqRef.current !== seq) return;
+          setPreviewUri(res.imageDataUri);
+          setPreviewBase64(res.imageBase64);
+          setPreviewPending(false);
+        })
+        .catch((err) => {
+          if (previewSeqRef.current !== seq) return;
+          setPreviewPending(false);
+          toast.error(`Preview failed: ${errorMessage(err)}`);
+        });
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [operations, renderDpi, fig, workspaceId, path, previewRpc, toast]);
+
+  const commitOps = useCallback((updater: (prev: EditOperation[]) => EditOperation[]) => {
+    setHistory((h) => {
+      const next = updater(h.present);
+      if (next === h.present) return h;
+      return {
+        past: [...h.past.slice(-39), h.present],
+        present: next,
+        future: [],
+      };
+    });
+    setDirty(true);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setHistory((h) => {
+      if (h.past.length === 0) return h;
+      const previous = h.past[h.past.length - 1];
+      return {
+        past: h.past.slice(0, -1),
+        present: previous,
+        future: [...h.future.slice(-39), h.present],
+      };
+    });
+    setDirty(true);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistory((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[h.future.length - 1];
+      return {
+        past: [...h.past.slice(-39), h.present],
+        present: next,
+        future: h.future.slice(0, -1),
+      };
+    });
+    setDirty(true);
+  }, []);
+
+  const handleClearAll = useCallback(() => {
+    if (operations.length === 0 && customRegions.length === 0) return;
+    if (operations.length > 0) commitOps(() => []);
+    setCustomRegions([]);
+    setSelections([]);
+    setLastMarqueeBbox(null);
+  }, [operations.length, customRegions.length, commitOps]);
+
+  const removeOpById = useCallback(
+    (id: string) => {
+      commitOps((prev) => prev.filter((op) => op.id !== id));
+    },
+    [commitOps],
+  );
+
+  // Only default a heading to centered alignment if it is horizontally centered on the page
+  const defaultAlignFor = useCallback(
+    (textEl: TextElement): TextAlign => {
+      if (!fig || textEl.role !== "heading") return "left";
+      const boxCenter = (textEl.bbox[0] + textEl.bbox[2]) * 0.5;
+      return Math.abs(boxCenter - fig.widthPt * 0.5) <= fig.widthPt * 0.06 ? "center" : "left";
+    },
+    [fig],
+  );
+
+  // Upsert a text edit (rename, move, align, style)
+  const upsertTextEdit = useCallback(
+    (
+      textEl: TextElement,
+      patch: Partial<{
+        newText: string;
+        dx: number;
+        dy: number;
+        fontSize: number;
+        bold: boolean;
+        italic: boolean;
+        color: string;
+        align: TextAlign;
+      }>,
+    ) => {
+      const defAlign = defaultAlignFor(textEl);
+      commitOps((prev) => {
+        const existing = prev.find((op) => op.id === textEl.id);
+        const base =
+          existing && existing.kind === "edit_text"
+            ? existing
+            : {
+                kind: "edit_text" as const,
+                id: textEl.id,
+                originalText: textEl.text,
+                newText: textEl.text,
+                bbox: textEl.bbox,
+                origin: textEl.origin,
+                dx: 0,
+                dy: 0,
+                fontSize: textEl.fontSize,
+                originalFontSize: textEl.fontSize,
+                fontName: textEl.fontName,
+                bold: textEl.bold,
+                italic: textEl.italic,
+                color: textEl.color,
+                angle: textEl.angle,
+                align: defAlign,
+                bgColor: textEl.bgColor,
+              };
+        const updated = { ...base, ...patch };
+        const unchanged =
+          updated.newText === textEl.text &&
+          Math.abs(updated.dx) < 0.1 &&
+          Math.abs(updated.dy) < 0.1 &&
+          Math.abs(updated.fontSize - textEl.fontSize) < 0.1 &&
+          updated.bold === textEl.bold &&
+          updated.italic === textEl.italic &&
+          updated.color === textEl.color &&
+          (updated.align ?? "left") === defAlign;
+        const filtered = prev.filter((op) => op.id !== textEl.id);
+        return unchanged ? filtered : [...filtered, updated];
+      });
+    },
+    [commitOps, defaultAlignFor],
+  );
+
+  const toggleDeleteText = useCallback(
+    (textEl: TextElement) => {
+      commitOps((prev) => {
+        const existing = prev.find((op) => op.id === textEl.id);
+        const filtered = prev.filter((op) => op.id !== textEl.id);
+        if (existing?.kind === "delete_text") return filtered;
+        return [
+          ...filtered,
+          {
+            kind: "delete_text",
+            id: textEl.id,
+            text: textEl.text,
+            bbox: textEl.bbox,
+            bgColor: textEl.bgColor,
+          },
+        ];
+      });
+    },
+    [commitOps],
+  );
+
+  const handleMoveText = useCallback(
+    (id: string, dxDelta: number, dyDelta: number) => {
+      const textEl = fig?.texts.find((t) => t.id === id);
+      if (!textEl) return;
+      const existing = operations.find((op) => op.id === id && op.kind === "edit_text");
+      const curDx = existing && existing.kind === "edit_text" ? existing.dx : 0;
+      const curDy = existing && existing.kind === "edit_text" ? existing.dy : 0;
+      upsertTextEdit(textEl, {
+        dx: Math.round((curDx + dxDelta) * 10) / 10,
+        dy: Math.round((curDy + dyDelta) * 10) / 10,
+      });
+    },
+    [fig, operations, upsertTextEdit],
+  );
+
+  const handleMoveAddedText = useCallback(
+    (id: string, dxDelta: number, dyDelta: number) => {
+      commitOps((prev) =>
+        prev.map((op) =>
+          op.kind === "add_text" && op.id === id
+            ? {
+                ...op,
+                x: Math.round((op.x + dxDelta) * 10) / 10,
+                y: Math.round((op.y + dyDelta) * 10) / 10,
+              }
+            : op,
+        ),
+      );
+    },
+    [commitOps],
+  );
+
+  const handleAddTextAt = useCallback(
+    (xPt: number, yPt: number) => {
+      const id = `add_${Date.now().toString(36)}`;
+      commitOps((prev) => [
+        ...prev,
+        {
+          kind: "add_text",
+          id,
+          text: "New label",
+          x: xPt,
+          y: yPt,
+          fontSize: 9,
+          bold: false,
+          italic: false,
+          color: "#111111",
+          angle: 0,
+          align: "left",
+        },
+      ]);
+      setSelections([{ kind: "added", id }]);
+      setInlineEditTarget({ kind: "added", id });
+      setTool("select");
+      setInspectorTab("selected");
+    },
+    [commitOps],
+  );
+
+  // Upsert a graphic/region edit (move, scale, recolor)
+  const upsertRegionEdit = useCallback(
+    (
+      reg: RegionCandidate,
+      patch: Partial<{
+        dx: number;
+        dy: number;
+        scale: number;
+        recolorHex: string | null;
+      }>,
+    ) => {
+      commitOps((prev) => {
+        const existing = prev.find((op) => op.id === reg.id);
+        const base =
+          existing && existing.kind === "move_region"
+            ? existing
+            : {
+                kind: "move_region" as const,
+                id: reg.id,
+                elementType: reg.elementType,
+                label: reg.label,
+                bbox: reg.bbox,
+                dx: 0,
+                dy: 0,
+                scale: 1,
+                recolorHex: null,
+                originalFillColor: reg.fillColor ?? null,
+                strokeColor: reg.strokeColor ?? null,
+                bgColor: reg.bgColor,
+                containedTexts: reg.containedTexts,
+              };
+        const updated = { ...base, ...patch };
+        const unchanged =
+          Math.abs(updated.dx) < 0.1 &&
+          Math.abs(updated.dy) < 0.1 &&
+          Math.abs((updated.scale ?? 1) - 1) < 0.01 &&
+          !updated.recolorHex;
+        const filtered = prev.filter((op) => op.id !== reg.id);
+        return unchanged ? filtered : [...filtered, updated];
+      });
+    },
+    [commitOps],
+  );
+
+  const handleMoveRegion = useCallback(
+    (reg: RegionCandidate, dxDelta: number, dyDelta: number) => {
+      const existing = operations.find((op) => op.id === reg.id && op.kind === "move_region");
+      const curDx = existing && existing.kind === "move_region" ? existing.dx : 0;
+      const curDy = existing && existing.kind === "move_region" ? existing.dy : 0;
+      upsertRegionEdit(reg, {
+        dx: Math.round((curDx + dxDelta) * 10) / 10,
+        dy: Math.round((curDy + dyDelta) * 10) / 10,
+      });
+    },
+    [operations, upsertRegionEdit],
+  );
+
+  const toggleDeleteRegion = useCallback(
+    (reg: RegionCandidate) => {
+      commitOps((prev) => {
+        const existing = prev.find((op) => op.id === reg.id);
+        const filtered = prev.filter((op) => op.id !== reg.id);
+        if (existing?.kind === "delete_region") return filtered;
+        return [
+          ...filtered,
+          {
+            kind: "delete_region",
+            id: reg.id,
+            elementType: reg.elementType,
+            label: reg.label,
+            bbox: reg.bbox,
+            bgColor: reg.bgColor,
+            containedTexts: reg.containedTexts,
+          },
+        ];
+      });
+    },
+    [commitOps],
+  );
+
+  const handleCreateCustomRegion = useCallback(
+    (bbox: BBox) => {
+      const contained = (fig?.texts ?? [])
+        .filter((t) => {
+          const cx = (t.bbox[0] + t.bbox[2]) * 0.5;
+          const cy = (t.bbox[1] + t.bbox[3]) * 0.5;
+          return cx >= bbox[0] && cx <= bbox[2] && cy >= bbox[1] && cy <= bbox[3];
+        })
+        .map((t) => t.text);
+      const id = `custom_${Date.now().toString(36)}`;
+      const label =
+        contained.length > 0
+          ? `Region: ${contained.slice(0, 2).join(" / ")}${contained.length > 2 ? ` (+${contained.length - 2})` : ""}`
+          : `Region [${bbox[0].toFixed(0)}, ${bbox[1].toFixed(0)}]`;
+      // Store as a selectable region without recording a no-op edit until the user actually moves/scales/deletes it!
+      setCustomRegions((prev) => [
+        ...prev,
+        {
+          id,
+          elementType: "region",
+          label,
+          bbox,
+          bgColor: "#ffffff",
+          fillColor: null,
+          strokeColor: null,
+          containedTexts: contained.slice(0, 12),
+        },
+      ]);
+      setSelections([{ kind: "region", id }]);
+      setLastMarqueeBbox(null);
+      setInspectorTab("selected");
+      toast.show("Region selected — drag, nudge, scale, or delete it.", { variant: "info" });
+    },
+    [fig, toast],
+  );
+
+  // Instant vector PDF Save
+  const handleSave = async () => {
+    if (!fig || saving) return;
+    setSaving(true);
+    try {
+      const res = await saveRpc({
+        workspaceId,
+        path,
+        pageIndex: fig.pageIndex,
+        mode: saveMode,
+        operations,
+      });
+      setDirty(false);
+      toast.show(
+        res.createdBackup
+          ? `Saved ${res.savedPath} (original backed up to ${res.backupPath})`
+          : `Saved ${res.savedPath}`,
+        { variant: "success" },
+      );
+      void inspectQuery.refetch();
+    } catch (err) {
+      toast.error(`Save failed: ${errorMessage(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Revert to original backup
+  const handleRevert = async () => {
+    if (!fig || reverting) return;
+    setReverting(true);
+    try {
+      const res = await revertRpc({ workspaceId, path });
+      if (res.reverted) {
+        loadedKeyRef.current = "";
+        setHistory({ past: [], present: [], future: [] });
+        setCustomRegions([]);
+        setDirty(false);
+        setSelections([]);
+        setLastMarqueeBbox(null);
+        toast.show("Reverted to original PDF.", { variant: "success" });
+        void inspectQuery.refetch();
+      } else {
+        toast.show("No original backup found.", { variant: "warning" });
+      }
+    } catch (err) {
+      toast.error(`Revert failed: ${errorMessage(err)}`);
+    } finally {
+      setReverting(false);
+    }
+  };
+
+  // Agent listing & live composers for attaching to current message without sending!
+  const agentsQuery = useQuery({
+    queryKey: ["fig-editor.agents", workspaceId, syncOpen],
+    queryFn: async () => {
+      const res = await paseo.agents.list({ page: { limit: 100 } });
+      return res.entries.map((e) => e.agent as unknown as WorkspaceAgentInfo);
+    },
+    enabled: syncOpen,
+  });
+
+  const recipients = useMemo(
+    () => workspaceRecipients(agentsQuery.data ?? [], workspaceId),
+    [agentsQuery.data, workspaceId],
+  );
+
+  const selectedAgent = useMemo(() => {
+    if (pickedAgentId) {
+      const found = recipients.find((r) => r.id === pickedAgentId);
+      if (found) return found;
+    }
+    return pickDefaultRecipient(recipients) ?? recipients[0];
+  }, [pickedAgentId, recipients]);
+
+  const focusedComposers = useComposers({ focused: true });
+  const selectedAgentComposers = useComposers(
+    selectedAgent ? { agentId: selectedAgent.id } : { focused: true },
+  );
+  const targetComposer = selectedAgentComposers[0] ?? focusedComposers[0] ?? null;
+
+  // Open Sync modal & auto-detect matching source scripts
+  const openSyncModal = () => {
+    setSyncOpen(true);
+    setFindingSources(true);
+    const terms: string[] = [];
+    for (const op of operations) {
+      if (op.kind === "delete_text") terms.push(op.text);
+      else if (op.kind === "edit_text") terms.push(op.originalText);
+      else if (op.kind === "move_region" || op.kind === "delete_region") terms.push(...op.containedTexts.slice(0, 3));
+    }
+    void findSources({ workspaceId, path, searchTerms: terms })
+      .then((res) => setDetectedSources(res.matches))
+      .catch(() => setDetectedSources([]))
+      .finally(() => setFindingSources(false));
+  };
+
+  const syncPromptText = useMemo(() => {
+    if (!fig) return "";
+    return buildAgentSyncPrompt({
+      figurePath: path,
+      pageIndex: fig.pageIndex,
+      pageCount: fig.pageCount,
+      widthPt: fig.widthPt,
+      heightPt: fig.heightPt,
+      operations,
+      sources: detectedSources,
+      extraNote,
+    });
+  }, [fig, path, operations, detectedSources, extraNote]);
+
+  // Attach edits to the currently open chat draft WITHOUT sending!
+  const handleAttachToDraft = async (mode: "attachment" | "insert_text") => {
+    if (!fig || attachingDraft) return;
+    if (!targetComposer) {
+      toast.error("No active chat composer found. Open an agent chat first or use Copy.");
+      return;
+    }
+    setAttachingDraft(true);
+    try {
+      let previewImagePath: string | undefined;
+      if (attachImage) {
+        let imgB64 = previewBase64 ?? undefined;
+        if (!imgB64 && operations.length > 0) {
+          const res = await previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: 150, operations });
+          imgB64 = res.imageBase64;
+        }
+        if (imgB64) {
+          const savedPrev = await savePreviewPng({ workspaceId, path, imageBase64: imgB64 });
+          previewImagePath = savedPrev.previewPath;
+        }
+      }
+
+      const fullPrompt = buildAgentSyncPrompt({
+        figurePath: path,
+        pageIndex: fig.pageIndex,
+        pageCount: fig.pageCount,
+        widthPt: fig.widthPt,
+        heightPt: fig.heightPt,
+        operations,
+        sources: detectedSources,
+        extraNote,
+        previewImagePath,
+      });
+
+      if (mode === "attachment") {
+        const fileName = basenameOf(path);
+        const itemId = `figedit:${path}:${Date.now()}`;
+        targetComposer.addAttachment({
+          sourceId: FIGURE_ATTACHMENT_SOURCE_ID,
+          item: {
+            id: itemId,
+            identifier: `${fileName} (${operations.length} edits)`,
+            title: `PDF Edits: ${fileName}`,
+            subtitle: `${operations.length} edit${operations.length === 1 ? "" : "s"}${previewImagePath ? " + preview PNG" : ""}`,
+            url: `https://paseo.local/pdf-editor/${encodeURIComponent(path)}`,
+            text: fullPrompt,
+            resourceType: "figure_edits",
+          },
+        });
+        toast.show("Attached figure edits to your current message (not sent yet).", { variant: "success" });
+      } else {
+        const prefix = targetComposer.prompt.trim().length > 0 ? "\n\n" : "";
+        targetComposer.insertText(prefix + fullPrompt);
+        toast.show("Inserted figure edits into your draft message (not sent yet).", { variant: "success" });
+      }
+      setSyncOpen(false);
+      void targetComposer.focus().catch(() => {});
+    } catch (err) {
+      toast.error(`Could not attach to draft: ${errorMessage(err)}`);
+    } finally {
+      setAttachingDraft(false);
+    }
+  };
+
+  const handleSendToAgent = async () => {
+    if (!selectedAgent || !fig || sendingToAgent) return;
+    setSendingToAgent(true);
+    try {
+      let imgB64 = attachImage ? previewBase64 ?? undefined : undefined;
+      if (attachImage && !imgB64 && operations.length > 0) {
+        const res = await previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: 150, operations });
+        imgB64 = res.imageBase64;
+      }
+      const outcome = await sendEditsToAgent(
+        paseo.agents as unknown as SyncAgentsApi,
+        selectedAgent.id,
+        syncPromptText,
+        imgB64,
+      );
+      if (outcome.status === "sent") {
+        toast.show(`Sent ${operations.length} figure edit(s) to ${selectedAgent.title || selectedAgent.provider}.`, {
+          variant: "success",
+        });
+        setSyncOpen(false);
+      } else if (outcome.status === "busy") {
+        toast.error(`Agent is currently ${outcome.label}. Use "Attach to Message" instead!`);
+        void agentsQuery.refetch();
+      } else {
+        toast.error("Selected agent is no longer available.");
+        void agentsQuery.refetch();
+      }
+    } catch (err) {
+      toast.error(`Failed to send to agent: ${errorMessage(err)}`);
+    } finally {
+      setSendingToAgent(false);
+    }
+  };
+
+  const handleCopyPrompt = async () => {
+    try {
+      await copyText(syncPromptText);
+      toast.show("Copied structured edit prompt.", { variant: "success" });
+    } catch {
+      toast.error("Could not copy to clipboard.");
+    }
+  };
+
+  // Selected element resolution
+  const selectedText = useMemo(
+    () => (selection?.kind === "text" ? fig?.texts.find((t) => t.id === selection.id) ?? null : null),
+    [selection, fig],
+  );
+  const selectedTextOp = useMemo(
+    () => (selectedText ? operations.find((op) => op.id === selectedText.id) ?? null : null),
+    [selectedText, operations],
+  );
+
+  const allRegions = useMemo(() => {
+    const list: RegionCandidate[] = [...(fig?.regions ?? []), ...customRegions];
+    const seen = new Set(list.map((r) => r.id));
+    for (const op of operations) {
+      if ((op.kind === "move_region" || op.kind === "delete_region") && !seen.has(op.id)) {
+        list.push({
+          id: op.id,
+          elementType: op.elementType ?? "region",
+          label: op.label,
+          bbox: op.bbox,
+          bgColor: op.bgColor,
+          fillColor: op.kind === "move_region" ? op.originalFillColor ?? null : null,
+          strokeColor: op.kind === "move_region" ? op.strokeColor ?? null : null,
+          containedTexts: op.containedTexts,
+        });
+        seen.add(op.id);
+      }
+    }
+    return list;
+  }, [fig, customRegions, operations]);
+
+  const selectedRegion = useMemo(
+    () => (selection?.kind === "region" ? allRegions.find((r) => r.id === selection.id) ?? null : null),
+    [selection, allRegions],
+  );
+  const selectedRegionOp = useMemo(
+    () => (selectedRegion ? operations.find((op) => op.id === selectedRegion.id) ?? null : null),
+    [selectedRegion, operations],
+  );
+
+  const selectedAddedOp = useMemo(
+    () =>
+      selection?.kind === "added"
+        ? operations.find((op): op is Extract<EditOperation, { kind: "add_text" }> => op.kind === "add_text" && op.id === selection.id) ??
+          null
+        : null,
+    [selection, operations],
+  );
+
+  // Multi-selection & group operation helpers
+  const groupCtx = useMemo<GroupContext>(
+    () => ({
+      texts: fig?.texts ?? [],
+      regions: allRegions,
+      operations,
+      pageWidthPt: fig?.widthPt ?? 500,
+      defaultAlignFor,
+    }),
+    [fig, allRegions, operations, defaultAlignFor],
+  );
+
+  const handleSelectItem = useCallback(
+    (item: SelectionItem, additive: boolean) => {
+      setInlineEditTarget(null);
+      setLastMarqueeBbox(null);
+      setSelections((prev) => {
+        const key = selectionKey(item);
+        const exists = prev.some((s) => selectionKey(s) === key);
+        if (additive) {
+          return exists ? prev.filter((s) => selectionKey(s) !== key) : [...prev, item];
+        }
+        return [item];
+      });
+      setInspectorTab("selected");
+    },
+    [],
+  );
+
+  const handleStartInlineEdit = useCallback((target: { kind: "text" | "added"; id: string }) => {
+    setSelections([target]);
+    setInlineEditTarget(target);
+    setInspectorTab("selected");
+  }, []);
+
+  const handleInlineTextChange = useCallback(
+    (target: { kind: "text" | "added"; id: string }, text: string) => {
+      if (target.kind === "text") {
+        const textEl = fig?.texts.find((t) => t.id === target.id);
+        if (textEl) upsertTextEdit(textEl, { newText: text });
+      } else {
+        commitOps((prev) =>
+          prev.map((op) => (op.kind === "add_text" && op.id === target.id ? { ...op, text } : op)),
+        );
+      }
+    },
+    [fig, upsertTextEdit, commitOps],
+  );
+
+  const handleMoveItemOrGroup = useCallback(
+    (item: SelectionItem, dxDeltaPt: number, dyDeltaPt: number) => {
+      const key = selectionKey(item);
+      const isInGroup = selections.length > 1 && selections.some((s) => selectionKey(s) === key);
+      const targets = isInGroup ? selections : [item];
+      if (!isInGroup) {
+        setSelections([item]);
+        setInspectorTab("selected");
+      }
+      commitOps((prev) =>
+        applyItemDeltas(
+          prev,
+          targets.map((t) => ({ item: t, dx: dxDeltaPt, dy: dyDeltaPt })),
+          groupCtx,
+        ),
+      );
+    },
+    [selections, commitOps, groupCtx],
+  );
+
+  const handleMarqueeSelect = useCallback(
+    (bbox: BBox) => {
+      if (!fig) return;
+      const hits: SelectionItem[] = [];
+      const [x0, y0, x1, y1] = bbox;
+      const intersects = (b: BBox) => b[0] < x1 && b[2] > x0 && b[1] < y1 && b[3] > y0;
+
+      for (const t of fig.texts) {
+        const item: SelectionItem = { kind: "text", id: t.id };
+        const cur = currentBBoxOf(item, groupCtx);
+        if (cur && intersects(cur)) hits.push(item);
+      }
+      for (const op of operations) {
+        if (op.kind === "add_text") {
+          const item: SelectionItem = { kind: "added", id: op.id };
+          const cur = currentBBoxOf(item, groupCtx);
+          if (cur && intersects(cur)) hits.push(item);
+        }
+      }
+      for (const r of allRegions) {
+        if (r.elementType === "curve" || r.elementType === "axis") continue;
+        const item: SelectionItem = { kind: "region", id: r.id };
+        const cur = currentBBoxOf(item, groupCtx);
+        if (cur && intersects(cur)) hits.push(item);
+      }
+
+      if (hits.length >= 2) {
+        setSelections(hits);
+        setLastMarqueeBbox(bbox);
+        setInspectorTab("selected");
+        toast.show(`Selected ${hits.length} elements — drag together or align in Inspector.`, { variant: "info" });
+      } else if (hits.length === 1) {
+        setSelections(hits);
+        setLastMarqueeBbox(bbox);
+        setInspectorTab("selected");
+      } else {
+        handleCreateCustomRegion(bbox);
+      }
+    },
+    [fig, groupCtx, operations, allRegions, toast, handleCreateCustomRegion],
+  );
+
+  const handleGroupNudge = useCallback(
+    (dx: number, dy: number) => {
+      if (selections.length === 0) return;
+      commitOps((prev) =>
+        applyItemDeltas(
+          prev,
+          selections.map((item) => ({ item, dx, dy })),
+          groupCtx,
+        ),
+      );
+    },
+    [selections, commitOps, groupCtx],
+  );
+
+  const handleGroupAlign = useCallback(
+    (mode: GroupAlignMode) => {
+      const deltas = computeAlignDeltas(selections, mode, groupCtx);
+      if (deltas.length === 0) return;
+      commitOps((prev) => applyItemDeltas(prev, deltas, groupCtx));
+    },
+    [selections, commitOps, groupCtx],
+  );
+
+  const handleGroupDistribute = useCallback(
+    (axis: GroupDistributeAxis) => {
+      const deltas = computeDistributeDeltas(selections, axis, groupCtx);
+      if (deltas.length === 0) return;
+      commitOps((prev) => applyItemDeltas(prev, deltas, groupCtx));
+    },
+    [selections, commitOps, groupCtx],
+  );
+
+  const handleCenterGroupOnPage = useCallback(() => {
+    const deltas = computeCenterGroupOnPageDeltas(selections, groupCtx);
+    if (deltas.length === 0) return;
+    commitOps((prev) => applyItemDeltas(prev, deltas, groupCtx));
+  }, [selections, commitOps, groupCtx]);
+
+  const handleGroupDelete = useCallback(() => {
+    if (selections.length === 0) return;
+    commitOps((prev) => applyGroupDelete(prev, selections, groupCtx));
+    setSelections([]);
+    setLastMarqueeBbox(null);
+  }, [selections, commitOps, groupCtx]);
+
+  // Mac keyboard arrow-key nudging (2 pt, or 10 pt with Shift), Delete/Backspace, and Escape
+  const kbRef = useRef({
+    selections,
+    inlineEditTarget,
+    handleGroupNudge,
+    handleGroupDelete,
+  });
+  kbRef.current = {
+    selections,
+    inlineEditTarget,
+    handleGroupNudge,
+    handleGroupDelete,
+  };
+
+  useEffect(() => {
+    return attachKeyboardShortcuts({
+      hasSelection: () => kbRef.current.selections.length > 0,
+      isInlineEditing: () => kbRef.current.inlineEditTarget !== null,
+      onNudge: (dx, dy) => kbRef.current.handleGroupNudge(dx, dy),
+      onDelete: () => kbRef.current.handleGroupDelete(),
+      onEscape: () => {
+        setInlineEditTarget(null);
+        setSelections([]);
+        setLastMarqueeBbox(null);
+      },
+    });
+  }, []);
+
+  const filteredTexts = useMemo(() => {
+    const all = fig?.texts ?? [];
+    const q = elementSearch.trim().toLowerCase();
+    if (!q) return all.slice(0, 50);
+    return all.filter((t) => t.text.toLowerCase().includes(q)).slice(0, 50);
+  }, [fig, elementSearch]);
+
+  const filteredShapes = useMemo(() => {
+    const q = elementSearch.trim().toLowerCase();
+    if (!q) return allRegions.slice(0, 40);
+    return allRegions
+      .filter(
+        (r) =>
+          r.label.toLowerCase().includes(q) ||
+          r.elementType.toLowerCase().includes(q) ||
+          r.containedTexts.some((t) => t.toLowerCase().includes(q)),
+      )
+      .slice(0, 40);
+  }, [allRegions, elementSearch]);
+
+  // Extract distinct non-white colors already used in this PDF so Recolor suggests the figure's own palette first
+  const documentColors = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (c?: string | null) => {
+      if (!c) return;
+      const norm = c.trim().toLowerCase();
+      if (!/^#[0-9a-f]{6}$/.test(norm) || norm === "#ffffff" || seen.has(norm)) return;
+      seen.add(norm);
+      out.push(norm);
+    };
+    for (const r of fig?.regions ?? []) {
+      add(r.fillColor);
+      add(r.strokeColor);
+    }
+    for (const t of fig?.texts ?? []) {
+      add(t.color);
+    }
+    return out.slice(0, 8);
+  }, [fig]);
+
+  const isWide = !layout.compact && winWidth >= 900;
+  const sidebarReserve = isWide && sidebarOpen ? sidebarWidth + 90 : 60;
+  const baseCanvasWidth = isWide ? Math.min(960, Math.max(360, winWidth - sidebarReserve)) : Math.max(300, winWidth - 36);
+  const displayWidth = Math.round(baseCanvasWidth * zoom);
+  const displayHeight = fig ? Math.round(displayWidth * (fig.heightPt / Math.max(1, fig.widthPt))) : 400;
+
+  const pill = (active: boolean, tone?: "accent" | "danger" | "success") => ({
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor:
+      tone === "danger"
+        ? "#dc2626"
+        : tone === "success"
+          ? "#059669"
+          : active
+            ? theme.colors.accent
+            : theme.colors.border,
+    backgroundColor:
+      tone === "danger"
+        ? "rgba(220, 38, 38, 0.12)"
+        : tone === "success"
+          ? "rgba(5, 150, 105, 0.12)"
+          : active
+            ? theme.colors.accent
+            : theme.colors.surface1,
+  });
+
+  const pillText = (active: boolean, tone?: "accent" | "danger" | "success") => ({
+    fontSize: 12,
+    fontWeight: "600" as const,
+    color:
+      tone === "danger"
+        ? "#dc2626"
+        : tone === "success"
+          ? "#059669"
+          : active
+            ? theme.colors.accentForeground
+            : theme.colors.foreground,
+  });
+
+  if (inspectQuery.isPending) {
+    return (
+      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface0, gap: 10 }}>
+        <ActivityIndicator color={theme.colors.accent} />
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>Inspecting vector elements in {basenameOf(path)}…</Text>
+      </View>
+    );
+  }
+
+  if (inspectQuery.isError || !fig) {
+    return (
+      <View style={{ flex: 1, padding: 20, backgroundColor: theme.colors.surface0, gap: 12 }}>
+        <Text style={{ color: "#dc2626", fontSize: 14, fontWeight: "600" }}>Could not open figure</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{errorMessage(inspectQuery.error)}</Text>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          <Pressable style={pill(true)} onPress={() => void inspectQuery.refetch()}>
+            <Text style={pillText(true)}>Retry</Text>
+          </Pressable>
+          {onBack && (
+            <Pressable style={pill(false)} onPress={onBack}>
+              <Text style={pillText(false)}>Back</Text>
+            </Pressable>
+          )}
+        </View>
+      </View>
+    );
+  }
+
+  const activeImageUri = previewUri ?? fig.imageDataUri;
+  const activeTextAlign: TextAlign =
+    selectedTextOp?.kind === "edit_text"
+      ? (selectedTextOp.align ?? (selectedText ? defaultAlignFor(selectedText) : "left"))
+      : (selectedText ? defaultAlignFor(selectedText) : "left");
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {/* Top Toolbar */}
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        }}
+      >
+        {/* Left: Navigation & File title */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+          {onBack && (
+            <Pressable style={pill(false)} onPress={onBack}>
+              <Text style={pillText(false)}>← PDFs</Text>
+            </Pressable>
+          )}
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", maxWidth: 200 }}>
+            {basenameOf(path)}
+          </Text>
+          {fig.pageCount > 1 && (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Pressable style={pill(false)} disabled={pageIndex <= 0} onPress={() => setPageIndex((p) => Math.max(0, p - 1))}>
+                <Text style={pillText(false)}>‹</Text>
+              </Pressable>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {pageIndex + 1}/{fig.pageCount}
+              </Text>
+              <Pressable
+                style={pill(false)}
+                disabled={pageIndex >= fig.pageCount - 1}
+                onPress={() => setPageIndex((p) => Math.min(fig.pageCount - 1, p + 1))}
+              >
+                <Text style={pillText(false)}>›</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+
+        {/* Center: Clean Select / + Label / Outlines / Zoom */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <Pressable style={pill(tool === "select")} onPress={() => setTool("select")}>
+            <Text style={pillText(tool === "select")}>Select</Text>
+          </Pressable>
+          <Pressable style={pill(tool === "add")} onPress={() => setTool("add")}>
+            <Text style={pillText(tool === "add")}>+ Label</Text>
+          </Pressable>
+
+          <Pressable style={pill(showOutlines)} onPress={() => setShowOutlines((v) => !v)}>
+            <Text style={pillText(showOutlines)}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text>
+          </Pressable>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+            <Pressable style={pill(false)} onPress={() => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100))}>
+              <Text style={pillText(false)}>−</Text>
+            </Pressable>
+            <Pressable style={pill(false)} onPress={() => setZoom(1.0)}>
+              <Text style={pillText(false)}>{Math.round(zoom * 100)}%</Text>
+            </Pressable>
+            <Pressable style={pill(false)} onPress={() => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100))}>
+              <Text style={pillText(false)}>+</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* Right: Undo/Redo, Instant Save PDF, Sync to Code */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <Pressable style={[pill(false), { opacity: undoStack.length ? 1 : 0.4 }]} disabled={!undoStack.length} onPress={handleUndo}>
+            <Text style={pillText(false)}>Undo</Text>
+          </Pressable>
+          <Pressable style={[pill(false), { opacity: redoStack.length ? 1 : 0.4 }]} disabled={!redoStack.length} onPress={handleRedo}>
+            <Text style={pillText(false)}>Redo</Text>
+          </Pressable>
+          {onOpenFullScreen && (
+            <Pressable style={pill(false)} onPress={onOpenFullScreen}>
+              <Text style={pillText(false)}>Full View</Text>
+            </Pressable>
+          )}
+          <Pressable style={pill(false)} onPress={() => void inspectQuery.refetch()}>
+            <Text style={pillText(false)}>Reload</Text>
+          </Pressable>
+          <Pressable
+            style={[pill(false, "success"), { opacity: saving ? 0.5 : 1 }]}
+            disabled={saving}
+            onPress={() => void handleSave()}
+          >
+            <Text style={pillText(false, "success")}>{saving ? "Saving…" : "Save PDF"}</Text>
+          </Pressable>
+          <Pressable
+            style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
+            disabled={operations.length === 0}
+            onPress={openSyncModal}
+          >
+            <Text style={pillText(true)}>Sync to Code ({operations.length})</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="PDF Editor help and shortcuts"
+            style={pill(helpOpen)}
+            onPress={() => setHelpOpen(true)}
+          >
+            <Text style={pillText(helpOpen)}>?</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            style={[pill(false), { paddingHorizontal: 7, justifyContent: "center", alignItems: "center" }]}
+            onPress={() => setSidebarOpen((v) => !v)}
+          >
+            <Icon
+              name={sidebarOpen ? "PanelRightClose" : "PanelRightOpen"}
+              size={15}
+              color={theme.colors.foreground}
+            />
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Main Workspace: Interactive Canvas + Collapsible Inspector */}
+      <View style={{ flex: 1, flexDirection: isWide ? "row" : "column" }}>
+        {/* Canvas Area: single native 2D scrollable viewport on web (smooth horizontal + vertical macOS trackpad swipe + pinch zoom) */}
+        <View ref={setCanvasViewportNode} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+          {Platform.OS === "web" ? (
+            <View
+              style={{
+                padding: 16,
+                minWidth: displayWidth + 32,
+                minHeight: displayHeight + 32,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <FigureCanvas
+                theme={theme}
+                imageUri={activeImageUri}
+                widthPt={fig.widthPt}
+                heightPt={fig.heightPt}
+                displayWidth={displayWidth}
+                displayHeight={displayHeight}
+                tool={tool}
+                showOutlines={showOutlines}
+                texts={fig.texts}
+                regions={allRegions}
+                operations={operations}
+                selections={selections}
+                inlineEditTarget={inlineEditTarget}
+                previewPending={previewPending}
+                onDragActiveChange={setCanvasDragging}
+                onSelectItem={handleSelectItem}
+                onStartInlineEdit={handleStartInlineEdit}
+                onInlineTextChange={handleInlineTextChange}
+                onFinishInlineEdit={() => setInlineEditTarget(null)}
+                onClearSelection={() => {
+                  setInlineEditTarget(null);
+                  setSelections([]);
+                  setLastMarqueeBbox(null);
+                }}
+                onMoveItemOrGroup={handleMoveItemOrGroup}
+                onMarqueeSelect={handleMarqueeSelect}
+                onAddTextAt={handleAddTextAt}
+              />
+            </View>
+          ) : (
+            <ScrollView style={{ flex: 1 }} scrollEnabled={!canvasDragging} contentContainerStyle={{ padding: 14, alignItems: "center" }}>
+              <ScrollView horizontal scrollEnabled={!canvasDragging} contentContainerStyle={{ alignItems: "center" }}>
+                <FigureCanvas
+                  theme={theme}
+                  imageUri={activeImageUri}
+                  widthPt={fig.widthPt}
+                  heightPt={fig.heightPt}
+                  displayWidth={displayWidth}
+                  displayHeight={displayHeight}
+                  tool={tool}
+                  showOutlines={showOutlines}
+                  texts={fig.texts}
+                  regions={allRegions}
+                  operations={operations}
+                  selections={selections}
+                  inlineEditTarget={inlineEditTarget}
+                  previewPending={previewPending}
+                  onDragActiveChange={setCanvasDragging}
+                  onSelectItem={handleSelectItem}
+                  onStartInlineEdit={handleStartInlineEdit}
+                  onInlineTextChange={handleInlineTextChange}
+                  onFinishInlineEdit={() => setInlineEditTarget(null)}
+                  onClearSelection={() => {
+                    setInlineEditTarget(null);
+                    setSelections([]);
+                    setLastMarqueeBbox(null);
+                  }}
+                  onMoveItemOrGroup={handleMoveItemOrGroup}
+                  onMarqueeSelect={handleMarqueeSelect}
+                  onAddTextAt={handleAddTextAt}
+                />
+              </ScrollView>
+            </ScrollView>
+          )}
+        </View>
+
+        {/* Draggable Sidebar Resize Handle (desktop / wide layout) */}
+        {sidebarOpen && isWide && (
+          <View
+            {...sidebarResizePan.panHandlers}
+            accessibilityLabel="Resize sidebar"
+            style={{
+              width: 7,
+              backgroundColor: resizingSidebar ? theme.colors.accent : theme.colors.surface0,
+              borderLeftWidth: 1,
+              borderRightWidth: 1,
+              borderColor: resizingSidebar ? theme.colors.accent : theme.colors.border,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <View
+              style={{
+                width: 2,
+                height: 28,
+                borderRadius: 1,
+                backgroundColor: resizingSidebar ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                opacity: 0.45,
+              }}
+            />
+          </View>
+        )}
+
+        {/* Collapsible & Resizable Right / Bottom Inspector Panel */}
+        {sidebarOpen && (
+        <View
+          style={{
+            width: isWide ? sidebarWidth : "100%",
+            height: isWide ? undefined : 280,
+            borderLeftWidth: 0,
+            borderTopWidth: isWide ? 0 : 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          {/* Inspector tabs */}
+          <View
+            style={{
+              flexDirection: "row",
+              borderBottomWidth: 1,
+              borderColor: theme.colors.border,
+              paddingHorizontal: 8,
+              paddingVertical: 6,
+              gap: 6,
+            }}
+          >
+            <Pressable style={pill(inspectorTab === "selected")} onPress={() => setInspectorTab("selected")}>
+              <Text style={pillText(inspectorTab === "selected")}>Inspector</Text>
+            </Pressable>
+            <Pressable style={pill(inspectorTab === "edits")} onPress={() => setInspectorTab("edits")}>
+              <Text style={pillText(inspectorTab === "edits")}>Edits ({operations.length})</Text>
+            </Pressable>
+            <Pressable style={pill(inspectorTab === "elements")} onPress={() => setInspectorTab("elements")}>
+              <Text style={pillText(inspectorTab === "elements")}>Elements</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 12 }}>
+            {/* TAB 1: Selected Element / Multi-Selection Group Inspector */}
+            {inspectorTab === "selected" && (
+              <>
+                {selections.length >= 2 ? (
+                  <View style={{ gap: 12 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                        Group ({selections.length} selected)
+                      </Text>
+                      <View style={{ flexDirection: "row", gap: 5 }}>
+                        <Pressable style={pill(false)} onPress={() => { setSelections([]); setLastMarqueeBbox(null); }}>
+                          <Text style={pillText(false)}>Clear</Text>
+                        </Pressable>
+                        <Pressable style={pill(false, "danger")} onPress={handleGroupDelete}>
+                          <Text style={pillText(false, "danger")}>Delete All</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {/* Group Move */}
+                    <View style={{ gap: 6 }}>
+                      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Move all together (or drag on canvas)</Text>
+                        <Pressable style={pill(false)} onPress={() => setNudgeStep((s) => (s === 2 ? 4 : s === 4 ? 10 : 2))}>
+                          <Text style={pillText(false)}>{nudgeStep} pt</Text>
+                        </Pressable>
+                      </View>
+                      <View style={{ flexDirection: "row", gap: 6 }}>
+                        <Pressable style={pill(false)} onPress={() => handleGroupNudge(-nudgeStep, 0)}>
+                          <Text style={pillText(false)}>←</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupNudge(0, -nudgeStep)}>
+                          <Text style={pillText(false)}>↑</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupNudge(0, nudgeStep)}>
+                          <Text style={pillText(false)}>↓</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupNudge(nudgeStep, 0)}>
+                          <Text style={pillText(false)}>→</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {/* Horizontal Alignment */}
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Align horizontally</Text>
+                      <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
+                        <Pressable style={pill(false)} onPress={() => handleGroupAlign("left")}>
+                          <Text style={pillText(false)}>Align Left</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupAlign("center_h")}>
+                          <Text style={pillText(false)}>Center H</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupAlign("right")}>
+                          <Text style={pillText(false)}>Align Right</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {/* Vertical Alignment */}
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Align vertically</Text>
+                      <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
+                        <Pressable style={pill(false)} onPress={() => handleGroupAlign("top")}>
+                          <Text style={pillText(false)}>Align Top</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupAlign("middle_v")}>
+                          <Text style={pillText(false)}>Middle V</Text>
+                        </Pressable>
+                        <Pressable style={pill(false)} onPress={() => handleGroupAlign("bottom")}>
+                          <Text style={pillText(false)}>Align Bottom</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {/* Distribute & Center on Page */}
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Spacing & page</Text>
+                      <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
+                        {selections.length >= 3 && (
+                          <>
+                            <Pressable style={pill(false)} onPress={() => handleGroupDistribute("horizontal")}>
+                              <Text style={pillText(false)}>Distribute H</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleGroupDistribute("vertical")}>
+                              <Text style={pillText(false)}>Distribute V</Text>
+                            </Pressable>
+                          </>
+                        )}
+                        <Pressable style={pill(false)} onPress={handleCenterGroupOnPage}>
+                          <Text style={pillText(false)}>Center Group on Page</Text>
+                        </Pressable>
+                        {lastMarqueeBbox && (
+                          <Pressable style={pill(false)} onPress={() => handleCreateCustomRegion(lastMarqueeBbox)}>
+                            <Text style={pillText(false)}>Treat Box as Vector Region</Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </View>
+
+                    {/* Selected items list */}
+                    <View style={{ gap: 4 }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Selected items</Text>
+                      {selections.map((item) => {
+                        const k = selectionKey(item);
+                        return (
+                          <View
+                            key={k}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              paddingHorizontal: 8,
+                              paddingVertical: 5,
+                              borderRadius: 5,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface0,
+                            }}
+                          >
+                            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
+                              {describeSelectionItem(item, groupCtx)}
+                            </Text>
+                            <Pressable
+                              onPress={() => setSelections((prev) => prev.filter((s) => selectionKey(s) !== k))}
+                              style={{ paddingHorizontal: 5 }}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "700" }}>×</Text>
+                            </Pressable>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : selectedText ? (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                        {selectedText.role === "heading"
+                          ? "Heading"
+                          : selectedText.role === "panel_label"
+                            ? "Panel Label"
+                            : "Text Label"}
+                      </Text>
+                      <Pressable
+                        style={pill(false, selectedTextOp?.kind === "delete_text" ? "success" : "danger")}
+                        onPress={() => toggleDeleteText(selectedText)}
+                      >
+                        <Text style={pillText(false, selectedTextOp?.kind === "delete_text" ? "success" : "danger")}>
+                          {selectedTextOp?.kind === "delete_text" ? "Restore" : "Delete"}
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    {selectedTextOp?.kind === "delete_text" ? (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                        Marked for deletion: "{selectedText.text}". Click Restore to bring it back.
+                      </Text>
+                    ) : (
+                      <>
+                        <View style={{ gap: 4 }}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Label text</Text>
+                          <TextInput
+                            value={selectedTextOp?.kind === "edit_text" ? selectedTextOp.newText : selectedText.text}
+                            onChangeText={(txt) => upsertTextEdit(selectedText, { newText: txt })}
+                            style={{
+                              color: theme.colors.foreground,
+                              backgroundColor: theme.colors.surface0,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              borderRadius: 6,
+                              paddingHorizontal: 8,
+                              paddingVertical: 6,
+                              fontSize: 13,
+                            }}
+                          />
+                        </View>
+
+                        {/* Alignment inside text box + Center on Page */}
+                        <View style={{ gap: 5 }}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Text alignment</Text>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                            {(["left", "center", "right"] as const).map((al) => (
+                              <Pressable key={al} style={pill(activeTextAlign === al)} onPress={() => upsertTextEdit(selectedText, { align: al })}>
+                                <Text style={pillText(activeTextAlign === al)}>
+                                  {al === "left" ? "Left" : al === "center" ? "Center" : "Right"}
+                                </Text>
+                              </Pressable>
+                            ))}
+                            <Pressable
+                              style={pill(false)}
+                              onPress={() => {
+                                const boxCenterX = (selectedText.bbox[0] + selectedText.bbox[2]) * 0.5;
+                                const centerDx = Math.round((fig.widthPt * 0.5 - boxCenterX) * 10) / 10;
+                                upsertTextEdit(selectedText, { align: "center", dx: centerDx });
+                              }}
+                            >
+                              <Text style={pillText(false)}>Center on Page</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+
+                        {/* Font size & style */}
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Size:</Text>
+                          <Pressable
+                            style={pill(false)}
+                            onPress={() => {
+                              const cur = selectedTextOp?.kind === "edit_text" ? selectedTextOp.fontSize : selectedText.fontSize;
+                              upsertTextEdit(selectedText, { fontSize: Math.max(3, Math.round((cur - 0.5) * 10) / 10) });
+                            }}
+                          >
+                            <Text style={pillText(false)}>−</Text>
+                          </Pressable>
+                          <NumericBox
+                            value={selectedTextOp?.kind === "edit_text" ? selectedTextOp.fontSize : selectedText.fontSize}
+                            min={3}
+                            max={72}
+                            decimals={1}
+                            unit="pt"
+                            theme={theme}
+                            onCommit={(nextSize) => upsertTextEdit(selectedText, { fontSize: nextSize })}
+                          />
+                          <Pressable
+                            style={pill(false)}
+                            onPress={() => {
+                              const cur = selectedTextOp?.kind === "edit_text" ? selectedTextOp.fontSize : selectedText.fontSize;
+                              upsertTextEdit(selectedText, { fontSize: Math.min(48, Math.round((cur + 0.5) * 10) / 10) });
+                            }}
+                          >
+                            <Text style={pillText(false)}>+</Text>
+                          </Pressable>
+                          <Pressable
+                            style={pill(selectedTextOp?.kind === "edit_text" ? selectedTextOp.bold : selectedText.bold)}
+                            onPress={() => {
+                              const cur = selectedTextOp?.kind === "edit_text" ? selectedTextOp.bold : selectedText.bold;
+                              upsertTextEdit(selectedText, { bold: !cur });
+                            }}
+                          >
+                            <Text style={pillText(selectedTextOp?.kind === "edit_text" ? selectedTextOp.bold : selectedText.bold)}>B</Text>
+                          </Pressable>
+                          <Pressable
+                            style={pill(selectedTextOp?.kind === "edit_text" ? selectedTextOp.italic : selectedText.italic)}
+                            onPress={() => {
+                              const cur = selectedTextOp?.kind === "edit_text" ? selectedTextOp.italic : selectedText.italic;
+                              upsertTextEdit(selectedText, { italic: !cur });
+                            }}
+                          >
+                            <Text style={pillText(selectedTextOp?.kind === "edit_text" ? selectedTextOp.italic : selectedText.italic)}>I</Text>
+                          </Pressable>
+                        </View>
+
+                        {/* Color swatches (figure's own palette + Nature palette + custom hex) */}
+                        <ColorPickerRow
+                          label="Color (figure palette + custom hex):"
+                          activeColor={selectedTextOp?.kind === "edit_text" ? selectedTextOp.color : selectedText.color}
+                          documentColors={documentColors}
+                          theme={theme}
+                          onSelect={(hex) => upsertTextEdit(selectedText, { color: hex })}
+                        />
+
+                        {/* Position nudge pad */}
+                        <View style={{ gap: 6 }}>
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                              Move:{" "}
+                              {selectedTextOp?.kind === "edit_text"
+                                ? `dx=${selectedTextOp.dx >= 0 ? "+" : ""}${selectedTextOp.dx.toFixed(1)}, dy=${selectedTextOp.dy >= 0 ? "+" : ""}${selectedTextOp.dy.toFixed(1)} pt`
+                                : "0, 0 pt"}
+                            </Text>
+                            <Pressable style={pill(false)} onPress={() => setNudgeStep((s) => (s === 2 ? 4 : s === 4 ? 10 : 2))}>
+                              <Text style={pillText(false)}>{nudgeStep} pt</Text>
+                            </Pressable>
+                          </View>
+                          <View style={{ flexDirection: "row", gap: 6 }}>
+                            <Pressable style={pill(false)} onPress={() => handleMoveText(selectedText.id, -nudgeStep, 0)}>
+                              <Text style={pillText(false)}>←</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleMoveText(selectedText.id, 0, -nudgeStep)}>
+                              <Text style={pillText(false)}>↑</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleMoveText(selectedText.id, 0, nudgeStep)}>
+                              <Text style={pillText(false)}>↓</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleMoveText(selectedText.id, nudgeStep, 0)}>
+                              <Text style={pillText(false)}>→</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+
+                        {selectedTextOp && (
+                          <Pressable style={pill(false)} onPress={() => removeOpById(selectedText.id)}>
+                            <Text style={pillText(false)}>Reset this label</Text>
+                          </Pressable>
+                        )}
+                      </>
+                    )}
+                  </View>
+                ) : selectedRegion ? (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", flex: 1 }}>
+                        {elementTypeTitle(selectedRegion.elementType)}
+                      </Text>
+                      <Pressable
+                        style={pill(false, selectedRegionOp?.kind === "delete_region" ? "success" : "danger")}
+                        onPress={() => toggleDeleteRegion(selectedRegion)}
+                      >
+                        <Text style={pillText(false, selectedRegionOp?.kind === "delete_region" ? "success" : "danger")}>
+                          {selectedRegionOp?.kind === "delete_region" ? "Restore" : "Delete"}
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{selectedRegion.label}</Text>
+                    {selectedRegion.containedTexts.length > 0 && (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        Contains: {selectedRegion.containedTexts.slice(0, 6).join(", ")}
+                      </Text>
+                    )}
+
+                    {selectedRegionOp?.kind !== "delete_region" && (
+                      <>
+                        {/* Move */}
+                        <View style={{ gap: 6 }}>
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                              Move:{" "}
+                              {selectedRegionOp?.kind === "move_region"
+                                ? `dx=${selectedRegionOp.dx >= 0 ? "+" : ""}${selectedRegionOp.dx.toFixed(1)}, dy=${selectedRegionOp.dy >= 0 ? "+" : ""}${selectedRegionOp.dy.toFixed(1)} pt`
+                                : "0, 0 pt"}
+                            </Text>
+                            <Pressable style={pill(false)} onPress={() => setNudgeStep((s) => (s === 2 ? 4 : s === 4 ? 10 : 2))}>
+                              <Text style={pillText(false)}>{nudgeStep} pt</Text>
+                            </Pressable>
+                          </View>
+                          <View style={{ flexDirection: "row", gap: 6 }}>
+                            <Pressable style={pill(false)} onPress={() => handleMoveRegion(selectedRegion, -nudgeStep, 0)}>
+                              <Text style={pillText(false)}>←</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleMoveRegion(selectedRegion, 0, -nudgeStep)}>
+                              <Text style={pillText(false)}>↑</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleMoveRegion(selectedRegion, 0, nudgeStep)}>
+                              <Text style={pillText(false)}>↓</Text>
+                            </Pressable>
+                            <Pressable style={pill(false)} onPress={() => handleMoveRegion(selectedRegion, nudgeStep, 0)}>
+                              <Text style={pillText(false)}>→</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+
+                        {/* Scale / Resize */}
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Scale:</Text>
+                          <Pressable
+                            style={pill(false)}
+                            onPress={() => {
+                              const cur = selectedRegionOp?.kind === "move_region" ? (selectedRegionOp.scale ?? 1) : 1;
+                              upsertRegionEdit(selectedRegion, { scale: Math.max(0.4, Math.round((cur - 0.1) * 100) / 100) });
+                            }}
+                          >
+                            <Text style={pillText(false)}>−</Text>
+                          </Pressable>
+                          <NumericBox
+                            value={Math.round((selectedRegionOp?.kind === "move_region" ? (selectedRegionOp.scale ?? 1) : 1) * 100)}
+                            min={25}
+                            max={300}
+                            decimals={0}
+                            unit="%"
+                            theme={theme}
+                            onCommit={(pct) => upsertRegionEdit(selectedRegion, { scale: Math.round(pct) / 100 })}
+                          />
+                          <Pressable
+                            style={pill(false)}
+                            onPress={() => {
+                              const cur = selectedRegionOp?.kind === "move_region" ? (selectedRegionOp.scale ?? 1) : 1;
+                              upsertRegionEdit(selectedRegion, { scale: Math.min(2.5, Math.round((cur + 0.1) * 100) / 100) });
+                            }}
+                          >
+                            <Text style={pillText(false)}>+</Text>
+                          </Pressable>
+                        </View>
+
+                        {/* Color picker for bars, shapes, curves, and brackets */}
+                        {(selectedRegion.elementType === "bar" ||
+                          selectedRegion.elementType === "shape" ||
+                          selectedRegion.elementType === "curve" ||
+                          selectedRegion.elementType === "bracket") && (
+                          <ColorPickerRow
+                            label="Recolor (figure palette + custom hex):"
+                            activeColor={
+                              selectedRegionOp?.kind === "move_region"
+                                ? (selectedRegionOp.recolorHex ?? selectedRegion.fillColor ?? selectedRegion.strokeColor ?? "#111111")
+                                : (selectedRegion.fillColor ?? selectedRegion.strokeColor ?? "#111111")
+                            }
+                            documentColors={documentColors}
+                            theme={theme}
+                            onSelect={(hex) => upsertRegionEdit(selectedRegion, { recolorHex: hex })}
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {selectedRegionOp && (
+                      <Pressable
+                        style={pill(false)}
+                        onPress={() => {
+                          removeOpById(selectedRegion.id);
+                          setSelections([]);
+                        }}
+                      >
+                        <Text style={pillText(false)}>Reset element</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                ) : selectedAddedOp ? (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Added Label</Text>
+                      <Pressable
+                        style={pill(false, "danger")}
+                        onPress={() => {
+                          removeOpById(selectedAddedOp.id);
+                          setSelections([]);
+                        }}
+                      >
+                        <Text style={pillText(false, "danger")}>Remove</Text>
+                      </Pressable>
+                    </View>
+                    <TextInput
+                      value={selectedAddedOp.text}
+                      onChangeText={(txt) =>
+                        commitOps((prev) =>
+                          prev.map((op) => (op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, text: txt } : op)),
+                        )
+                      }
+                      style={{
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        borderRadius: 6,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        fontSize: 13,
+                      }}
+                    />
+                    <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
+                      {(["left", "center", "right"] as const).map((al) => (
+                        <Pressable
+                          key={al}
+                          style={pill((selectedAddedOp.align ?? "left") === al)}
+                          onPress={() =>
+                            commitOps((prev) =>
+                              prev.map((op) => (op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, align: al } : op)),
+                            )
+                          }
+                        >
+                          <Text style={pillText((selectedAddedOp.align ?? "left") === al)}>
+                            {al === "left" ? "Left" : al === "center" ? "Center" : "Right"}
+                          </Text>
+                        </Pressable>
+                      ))}
+                      <Pressable
+                        style={pill(false)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id
+                                ? { ...op, x: Math.round(fig.widthPt * 5) / 10, align: "center" }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(false)}>Center on Page</Text>
+                      </Pressable>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+                      <Pressable
+                        style={pill(false)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id
+                                ? { ...op, fontSize: Math.max(4, op.fontSize - 1) }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(false)}>A−</Text>
+                      </Pressable>
+                      <NumericBox
+                        value={selectedAddedOp.fontSize}
+                        min={3}
+                        max={72}
+                        decimals={1}
+                        unit="pt"
+                        theme={theme}
+                        onCommit={(nextSize) =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, fontSize: nextSize } : op,
+                            ),
+                          )
+                        }
+                      />
+                      <Pressable
+                        style={pill(false)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id
+                                ? { ...op, fontSize: Math.min(36, op.fontSize + 1) }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(false)}>A+</Text>
+                      </Pressable>
+                      <Pressable
+                        style={pill(selectedAddedOp.bold)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, bold: !op.bold } : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(selectedAddedOp.bold)}>B</Text>
+                      </Pressable>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Pressable style={pill(false)} onPress={() => handleMoveAddedText(selectedAddedOp.id, -nudgeStep, 0)}>
+                        <Text style={pillText(false)}>←</Text>
+                      </Pressable>
+                      <Pressable style={pill(false)} onPress={() => handleMoveAddedText(selectedAddedOp.id, 0, -nudgeStep)}>
+                        <Text style={pillText(false)}>↑</Text>
+                      </Pressable>
+                      <Pressable style={pill(false)} onPress={() => handleMoveAddedText(selectedAddedOp.id, 0, nudgeStep)}>
+                        <Text style={pillText(false)}>↓</Text>
+                      </Pressable>
+                      <Pressable style={pill(false)} onPress={() => handleMoveAddedText(selectedAddedOp.id, nudgeStep, 0)}>
+                        <Text style={pillText(false)}>→</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <View style={{ gap: 10 }}>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Quick Guide</Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+                      • Click any text, heading, legend, bar, shape, or bracket to select it (use All / Text / Shapes filter if elements overlap).{"\n"}
+                      • Drag empty space on the figure to box-select any custom group.{"\n"}
+                      • Use "Outlines On/Off" to show or hide dashed clickable element borders.{"\n"}
+                      • Click "Sync to Code" to attach your edits to your current chat message or send directly.
+                    </Text>
+
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                        gap: 8,
+                      }}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>Save Mode</Text>
+                      <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                        <Pressable style={pill(saveMode === "overwrite")} onPress={() => setSaveMode("overwrite")}>
+                          <Text style={pillText(saveMode === "overwrite")}>Overwrite (.orig backup)</Text>
+                        </Pressable>
+                        <Pressable style={pill(saveMode === "copy")} onPress={() => setSaveMode("copy")}>
+                          <Text style={pillText(saveMode === "copy")}>_edited.pdf</Text>
+                        </Pressable>
+                      </View>
+                      {fig.hasBackup && (
+                        <Pressable style={pill(false, "danger")} disabled={reverting} onPress={() => void handleRevert()}>
+                          <Text style={pillText(false, "danger")}>
+                            {reverting ? "Reverting…" : "Revert to Original PDF"}
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  </View>
+                )}
+              </>
+            )}
+
+            {/* TAB 2: Change Log */}
+            {inspectorTab === "edits" && (
+              <View style={{ gap: 8 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                    Recorded Changes ({operations.length})
+                  </Text>
+                  {operations.length > 0 && (
+                    <Pressable style={pill(false, "danger")} onPress={handleClearAll}>
+                      <Text style={pillText(false, "danger")}>Clear all</Text>
+                    </Pressable>
+                  )}
+                </View>
+                {operations.length === 0 ? (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    No edits yet. Click any text or shape on the figure to start editing.
+                  </Text>
+                ) : (
+                  operations.map((op) => (
+                    <View
+                      key={op.id}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                      }}
+                    >
+                      <Pressable
+                        style={{ flex: 1 }}
+                        onPress={() => {
+                          setTool("select");
+                          if (op.kind === "delete_text" || op.kind === "edit_text") {
+                            setSelections([{ kind: "text", id: op.id }]);
+                          } else if (op.kind === "move_region" || op.kind === "delete_region") {
+                            setSelections([{ kind: "region", id: op.id }]);
+                          } else {
+                            setSelections([{ kind: "added", id: op.id }]);
+                          }
+                          setInspectorTab("selected");
+                        }}
+                      >
+                        <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{summarizeOperation(op)}</Text>
+                      </Pressable>
+                      <Pressable onPress={() => removeOpById(op.id)} style={{ paddingHorizontal: 6, paddingVertical: 2 }}>
+                        <Text style={{ color: "#dc2626", fontSize: 13, fontWeight: "700" }}>×</Text>
+                      </Pressable>
+                    </View>
+                  ))
+                )}
+              </View>
+            )}
+
+            {/* TAB 3: Searchable Elements (Shapes & Text) */}
+            {inspectorTab === "elements" && (
+              <View style={{ gap: 8 }}>
+                <TextInput
+                  placeholder="Search labels, legends, bars, shapes…"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  value={elementSearch}
+                  onChangeText={setElementSearch}
+                  style={{
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    borderRadius: 6,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    fontSize: 12,
+                  }}
+                />
+                {filteredShapes.length > 0 && (
+                  <>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "700" }}>
+                      SHAPES, LEGENDS & BARS ({filteredShapes.length})
+                    </Text>
+                    {filteredShapes.map((r) => {
+                      const item: SelectionItem = { kind: "region", id: r.id };
+                      const isSel = selectedKeySet.has(selectionKey(item));
+                      return (
+                        <View
+                          key={r.id}
+                          style={{
+                            padding: 7,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: isSel ? "#0d9488" : theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <Pressable
+                            onPress={() => {
+                              setTool("select");
+                              handleSelectItem(item, false);
+                            }}
+                            style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}
+                          >
+                            {r.fillColor && (
+                              <View
+                                style={{
+                                  width: 12,
+                                  height: 12,
+                                  borderRadius: 3,
+                                  backgroundColor: r.fillColor,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.border,
+                                }}
+                              />
+                            )}
+                            <View style={{ flex: 1 }}>
+                              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                                {r.label}
+                              </Text>
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                                {r.elementType} · ({r.bbox[0].toFixed(0)}, {r.bbox[1].toFixed(0)})
+                              </Text>
+                            </View>
+                          </Pressable>
+                          <Pressable
+                            style={pill(isSel)}
+                            onPress={() => {
+                              setTool("select");
+                              handleSelectItem(item, true);
+                            }}
+                          >
+                            <Text style={pillText(isSel)}>{isSel ? "✓" : "+"}</Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                  </>
+                )}
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "700", marginTop: 4 }}>
+                  TEXT & HEADINGS ({filteredTexts.length})
+                </Text>
+                {filteredTexts.map((t) => {
+                  const item: SelectionItem = { kind: "text", id: t.id };
+                  const isSel = selectedKeySet.has(selectionKey(item));
+                  return (
+                    <View
+                      key={t.id}
+                      style={{
+                        padding: 7,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: isSel ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <Pressable
+                        onPress={() => {
+                          setTool("select");
+                          handleSelectItem(item, false);
+                        }}
+                        style={{ flex: 1 }}
+                      >
+                        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: t.bold ? "700" : "400" }}>
+                          {t.text}
+                        </Text>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                          {t.role} · {t.fontSize.toFixed(1)} pt · ({t.bbox[0].toFixed(0)}, {t.bbox[1].toFixed(0)})
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        style={pill(isSel)}
+                        onPress={() => {
+                          setTool("select");
+                          handleSelectItem(item, true);
+                        }}
+                      >
+                        <Text style={pillText(isSel)}>{isSel ? "✓" : "+"}</Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </ScrollView>
+        </View>
+        )}
+      </View>
+
+      {/* Sync to Code Modal */}
+      <Modal
+        title="Sync Visual Edits to Code"
+        icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
+        open={syncOpen}
+        onOpenChange={setSyncOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 14 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              Attach your recorded visual edits to the chat message you are writing (without sending), or send them immediately to an agent.
+            </Text>
+
+            {/* Detected source scripts */}
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>
+                Detected Source Script(s)
+              </Text>
+              {findingSources ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Scanning workspace scripts…</Text>
+              ) : detectedSources.length === 0 ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  No matching script auto-detected (the agent will locate it in the workspace).
+                </Text>
+              ) : (
+                detectedSources.slice(0, 3).map((s) => (
+                  <View
+                    key={s.path}
+                    style={{
+                      padding: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>{s.path}</Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{s.reasons.join(" · ")}</Text>
+                  </View>
+                ))
+              )}
+            </View>
+
+            {/* Agent / Composer picker */}
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>Target Agent / Chat</Text>
+              {agentsQuery.isPending ? (
+                <ActivityIndicator size="small" color={theme.colors.accent} />
+              ) : recipients.length === 0 ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  No agents found in this workspace. Open an agent chat or use Copy below.
+                </Text>
+              ) : (
+                <View style={{ gap: 6 }}>
+                  {recipients.slice(0, 6).map((ag) => {
+                    const isPicked = selectedAgent?.id === ag.id;
+                    return (
+                      <Pressable
+                        key={ag.id}
+                        onPress={() => setPickedAgentId(ag.id)}
+                        style={{
+                          flexDirection: "row",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: isPicked ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: isPicked ? "rgba(37, 99, 235, 0.10)" : theme.colors.surface1,
+                        }}
+                      >
+                        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}>
+                          {ag.title || ag.provider}
+                        </Text>
+                        <Text style={{ color: ag.ready ? "#059669" : theme.colors.foregroundMuted, fontSize: 11 }}>
+                          {agentStatusLabel(ag)}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+
+            {/* Optional extra note */}
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>Optional extra note</Text>
+              <TextInput
+                placeholder="e.g. keep font size consistent across panels a–d"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                value={extraNote}
+                onChangeText={setExtraNote}
+                multiline
+                style={{
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  borderRadius: 6,
+                  padding: 8,
+                  minHeight: 48,
+                  fontSize: 12,
+                }}
+              />
+            </View>
+
+            {/* Attach preview toggle */}
+            <Pressable onPress={() => setAttachImage((v) => !v)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View style={pill(attachImage)}>
+                <Text style={pillText(attachImage)}>{attachImage ? "✓" : " "}</Text>
+              </View>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                Include rendered target preview PNG (recommended)
+              </Text>
+            </Pressable>
+
+            {/* Prompt preview */}
+            <View
+              style={{
+                padding: 10,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                maxHeight: 140,
+              }}
+            >
+              <ScrollView>
+                <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
+                  {syncPromptText}
+                </Text>
+              </ScrollView>
+            </View>
+
+            {/* Modal Actions: Attach to Draft (primary) | Insert Text | Send Now | Copy */}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
+              <Pressable style={pill(false)} onPress={() => void handleCopyPrompt()}>
+                <Text style={pillText(false)}>Copy</Text>
+              </Pressable>
+              <Pressable
+                style={[pill(false), { opacity: !targetComposer || attachingDraft ? 0.45 : 1 }]}
+                disabled={!targetComposer || attachingDraft}
+                onPress={() => void handleAttachToDraft("insert_text")}
+              >
+                <Text style={pillText(false)}>Insert in Draft</Text>
+              </Pressable>
+              <Pressable
+                style={[pill(false, "success"), { opacity: !selectedAgent?.ready || sendingToAgent ? 0.45 : 1 }]}
+                disabled={!selectedAgent?.ready || sendingToAgent}
+                onPress={() => void handleSendToAgent()}
+              >
+                <Text style={pillText(false, "success")}>{sendingToAgent ? "Sending…" : "Send Now"}</Text>
+              </Pressable>
+              <Pressable
+                style={[pill(true), { opacity: !targetComposer || attachingDraft ? 0.45 : 1 }]}
+                disabled={!targetComposer || attachingDraft}
+                onPress={() => void handleAttachToDraft("attachment")}
+              >
+                <Text style={pillText(true)}>{attachingDraft ? "Attaching…" : "Attach to Message"}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Help & Shortcuts Modal */}
+      <Modal
+        title="PDF Editor — Controls & Shortcuts"
+        icon={<Icon name="HelpCircle" size={16} color={theme.colors.accent} />}
+        open={helpOpen}
+        onOpenChange={setHelpOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 10 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Editing on the Canvas</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click any text</Text> to edit it directly on the figure (Enter to finish, Esc to close).{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Click & drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it.{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>+ Label</Text> lets you click anywhere on the figure and type a new label right in place.
+            </Text>
+
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Multi-Select & Alignment</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag a rectangle</Text> on empty space—or <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift+Click / Cmd+Click</Text>—to select multiple items together.{"\n"}
+              • Drag any selected item to move the whole group, or use the Inspector to align Left / Center / Right / Top / Middle / Bottom or Distribute evenly.
+            </Text>
+
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Keyboard & Trackpad</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Arrow keys (← ↑ ↓ →)</Text>: nudge selected element(s) by 2 pt (<Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift + Arrow</Text> = 10 pt).{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Delete / Backspace</Text>: delete selected element(s). <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Esc</Text>: clear selection.{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Touchpad pinch</Text> (or Cmd/Ctrl + scroll): zoom in/out. <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Two-finger swipe</Text>: scroll horizontally & vertically.
+            </Text>
+
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Saving & Syncing</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save PDF</Text>: instant vector PDF export (automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Code</Text>: attach your exact edits + target preview PNG to your current chat draft without sending, or send directly to an agent.
+            </Text>
+          </View>
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}

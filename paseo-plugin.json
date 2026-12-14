@@ -1,0 +1,18 @@
+{
+  "id": "paseo-pdf-editor",
+  "name": "PDF Editor",
+  "description": "Click-and-edit PDF & SVG figures right inside Paseo — double-click text to edit inline, move/align/recolor elements, pinch-to-zoom at print DPI, save instant vector PDFs, and sync exact edits back to your agent.",
+  "icon": "assets/icon.png",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.0"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

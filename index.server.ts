@@ -1,0 +1,185 @@
+import { existsSync } from "node:fs";
+import { mkdir, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, relative, sep } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  findSourcesRpc,
+  inspectFigureRpc,
+  listFiguresRpc,
+  previewFigureRpc,
+  revertFigureRpc,
+  saveFigureRpc,
+  savePreviewPngRpc,
+  searchFigureAttachmentsRpc,
+  type RegionCandidate,
+  type TextElement,
+} from "./shared/contracts";
+import { backupPathFor, editedCopyPathFor, resolveWorkspaceFile, sidecarPathFor, workspaceRoot } from "./server/paths";
+import { FigureWorkerClient } from "./server/worker-client";
+import {
+  findLikelySourceScripts,
+  listWorkspaceFigures,
+  readAllSidecarPages,
+  readSidecarState,
+  revertFigureBackup,
+  writeSidecarOperations,
+} from "./server/workspace";
+
+interface WorkerInspectResult {
+  pageCount: number;
+  pageIndex: number;
+  widthPt: number;
+  heightPt: number;
+  imageWidth: number;
+  imageHeight: number;
+  imageDataUri: string;
+  texts: TextElement[];
+  regions: RegionCandidate[];
+}
+
+interface WorkerPreviewResult {
+  imageWidth: number;
+  imageHeight: number;
+  imageDataUri: string;
+  imageBase64: string;
+}
+
+interface WorkerSaveResult {
+  savedPath: string;
+  backupPath: string | null;
+  createdBackup: boolean;
+}
+
+export default function contribute(server: PluginServerContext) {
+  const worker = new FigureWorkerClient();
+
+  server.handle(listFiguresRpc, async ({ workspaceId, query }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    return listWorkspaceFigures(root, query);
+  });
+
+  server.handle(inspectFigureRpc, async ({ workspaceId, path, pageIndex, dpi }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, relPath } = await resolveWorkspaceFile(root, path);
+    const backup = backupPathFor(absPath);
+    const hasBackup = existsSync(backup);
+    const sidecar = await readSidecarState(absPath, pageIndex);
+    // Use original backup only when our sidecar matches the current file (not regenerated externally by an agent)
+    const useBackup = hasBackup && sidecar.isFresh;
+    const sourceFile = useBackup ? backup : absPath;
+    const srcStat = await stat(sourceFile).catch(() => null);
+    const inspected = await worker.call<WorkerInspectResult>("inspect", {
+      filePath: sourceFile,
+      pageIndex,
+      dpi,
+    });
+    const rawSaved = sidecar.isFresh
+      ? (inspected.pageIndex === pageIndex ? sidecar.operations : (await readSidecarState(absPath, inspected.pageIndex)).operations)
+      : [];
+    // Prune any stale text operations whose original text no longer exists at that id/bbox
+    const textMap = new Map(inspected.texts.map((t) => [t.id, t]));
+    const savedOperations = rawSaved.filter((op) => {
+      if (op.kind === "delete_text") {
+        const cur = textMap.get(op.id);
+        return Boolean(cur && cur.text === op.text);
+      }
+      if (op.kind === "edit_text") {
+        const cur = textMap.get(op.id);
+        return Boolean(cur && cur.text === op.originalText);
+      }
+      return true;
+    });
+    const sidecarRel = relative(root, sidecarPathFor(absPath)).split(sep).join("/");
+    return {
+      path: relPath,
+      ...inspected,
+      savedOperations,
+      hasBackup: useBackup,
+      sidecarPath: sidecarRel,
+      sourceMtimeMs: Math.round(srcStat?.mtimeMs ?? Date.now()),
+    };
+  });
+
+  server.handle(previewFigureRpc, async ({ workspaceId, path, pageIndex, dpi, operations }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath } = await resolveWorkspaceFile(root, path);
+    const backup = backupPathFor(absPath);
+    const sidecar = await readSidecarState(absPath, pageIndex);
+    const sourceFile = existsSync(backup) && sidecar.isFresh ? backup : absPath;
+    return worker.call<WorkerPreviewResult>("preview", {
+      filePath: sourceFile,
+      pageIndex,
+      dpi,
+      operations,
+    });
+  });
+
+  server.handle(saveFigureRpc, async ({ workspaceId, path, pageIndex, mode, operations }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, relPath } = await resolveWorkspaceFile(root, path);
+    const backup = backupPathFor(absPath);
+    const allSidecar = await readAllSidecarPages(absPath);
+    const hasFreshBackup = existsSync(backup) && allSidecar.isFresh;
+    const sourceFile = hasFreshBackup ? backup : absPath;
+    const isSvg = absPath.toLowerCase().endsWith(".svg");
+    const targetAbs = mode === "copy" || isSvg ? editedCopyPathFor(absPath) : absPath;
+
+    // Merge all pages' saved edits with the current page's edits so multi-page PDFs never lose edits on other pages!
+    const mergedPages: Record<string, typeof operations> = allSidecar.isFresh ? { ...allSidecar.pages } : {};
+    if (operations.length > 0) {
+      mergedPages[String(pageIndex)] = operations;
+    } else {
+      delete mergedPages[String(pageIndex)];
+    }
+
+    const saved = await worker.call<WorkerSaveResult>("save", {
+      filePath: sourceFile,
+      outputPath: targetAbs,
+      backupPath: mode === "overwrite" && !isSvg ? backup : null,
+      pageIndex,
+      operations,
+      pagesOperations: mergedPages,
+    });
+
+    const sidecarAbs = await writeSidecarOperations(absPath, relPath, pageIndex, operations);
+    return {
+      savedPath: relative(root, saved.savedPath).split(sep).join("/"),
+      backupPath: saved.backupPath ? relative(root, saved.backupPath).split(sep).join("/") : null,
+      sidecarPath: relative(root, sidecarAbs).split(sep).join("/"),
+      createdBackup: saved.createdBackup,
+    };
+  });
+
+  server.handle(revertFigureRpc, async ({ workspaceId, path }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, relPath } = await resolveWorkspaceFile(root, path);
+    const reverted = await revertFigureBackup(absPath);
+    return { reverted, path: relPath };
+  });
+
+  server.handle(findSourcesRpc, async ({ workspaceId, path, searchTerms }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { relPath } = await resolveWorkspaceFile(root, path);
+    const matches = await findLikelySourceScripts(root, relPath, searchTerms);
+    return { matches };
+  });
+
+  server.handle(savePreviewPngRpc, async ({ workspaceId, path, imageBase64 }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath } = await resolveWorkspaceFile(root, path);
+    const previewDir = join(dirname(absPath), ".figedit");
+    await mkdir(previewDir, { recursive: true });
+    const stem = basename(absPath).replace(/\.(pdf|svg)$/i, "");
+    const outAbs = join(previewDir, `${stem}_target_preview.png`);
+    await writeFile(outAbs, Buffer.from(imageBase64, "base64"));
+    return { previewPath: relative(root, outAbs).split(sep).join("/") };
+  });
+
+  server.handle(searchFigureAttachmentsRpc, async () => {
+    return { items: [] };
+  });
+
+  return () => {
+    worker.dispose();
+  };
+}

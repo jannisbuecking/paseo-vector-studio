@@ -1,0 +1,266 @@
+import { defineRpc, PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const bboxSchema = z.tuple([z.number(), z.number(), z.number(), z.number()]);
+
+export const textAlignSchema = z.enum(["left", "center", "right"]);
+export type TextAlign = z.infer<typeof textAlignSchema>;
+
+export const graphicElementTypeSchema = z.enum([
+  "legend",
+  "bar",
+  "shape",
+  "bracket",
+  "error_bar",
+  "curve",
+  "axis",
+  "image",
+  "region",
+]);
+export type GraphicElementType = z.infer<typeof graphicElementTypeSchema>;
+
+export const textElementSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  bbox: bboxSchema,
+  origin: z.tuple([z.number(), z.number()]),
+  fontSize: z.number(),
+  fontName: z.string(),
+  bold: z.boolean(),
+  italic: z.boolean(),
+  color: z.string(),
+  angle: z.number(),
+  bgColor: z.string(),
+  role: z.enum(["heading", "panel_label", "axis_label", "legend", "text"]),
+});
+
+export const regionCandidateSchema = z.object({
+  id: z.string(),
+  elementType: graphicElementTypeSchema.default("region"),
+  label: z.string(),
+  bbox: bboxSchema,
+  bgColor: z.string(),
+  fillColor: z.string().nullable().optional(),
+  strokeColor: z.string().nullable().optional(),
+  points: z.array(z.tuple([z.number(), z.number()])).optional(),
+  containedTexts: z.array(z.string()),
+});
+
+export const deleteTextOpSchema = z.object({
+  kind: z.literal("delete_text"),
+  id: z.string(),
+  text: z.string(),
+  bbox: bboxSchema,
+  bgColor: z.string(),
+});
+
+export const editTextOpSchema = z.object({
+  kind: z.literal("edit_text"),
+  id: z.string(),
+  originalText: z.string(),
+  newText: z.string(),
+  bbox: bboxSchema,
+  origin: z.tuple([z.number(), z.number()]),
+  dx: z.number(),
+  dy: z.number(),
+  fontSize: z.number(),
+  originalFontSize: z.number().optional(),
+  fontName: z.string().optional(),
+  bold: z.boolean(),
+  italic: z.boolean(),
+  color: z.string(),
+  angle: z.number(),
+  align: textAlignSchema.optional(),
+  bgColor: z.string(),
+});
+
+export const addTextOpSchema = z.object({
+  kind: z.literal("add_text"),
+  id: z.string(),
+  text: z.string(),
+  x: z.number(),
+  y: z.number(),
+  fontSize: z.number(),
+  bold: z.boolean(),
+  italic: z.boolean(),
+  color: z.string(),
+  angle: z.number(),
+  align: textAlignSchema.optional(),
+});
+
+export const moveRegionOpSchema = z.object({
+  kind: z.literal("move_region"),
+  id: z.string(),
+  elementType: graphicElementTypeSchema.optional(),
+  label: z.string(),
+  bbox: bboxSchema,
+  dx: z.number(),
+  dy: z.number(),
+  scale: z.number().optional(),
+  recolorHex: z.string().nullable().optional(),
+  originalFillColor: z.string().nullable().optional(),
+  strokeColor: z.string().nullable().optional(),
+  bgColor: z.string(),
+  containedTexts: z.array(z.string()),
+});
+
+export const deleteRegionOpSchema = z.object({
+  kind: z.literal("delete_region"),
+  id: z.string(),
+  elementType: graphicElementTypeSchema.optional(),
+  label: z.string(),
+  bbox: bboxSchema,
+  bgColor: z.string(),
+  containedTexts: z.array(z.string()),
+});
+
+export const editOperationSchema = z.discriminatedUnion("kind", [
+  deleteTextOpSchema,
+  editTextOpSchema,
+  addTextOpSchema,
+  moveRegionOpSchema,
+  deleteRegionOpSchema,
+]);
+
+export type BBox = z.infer<typeof bboxSchema>;
+export type TextElement = z.infer<typeof textElementSchema>;
+export type RegionCandidate = z.infer<typeof regionCandidateSchema>;
+export type EditOperation = z.infer<typeof editOperationSchema>;
+
+export const figureEntrySchema = z.object({
+  path: z.string(),
+  name: z.string(),
+  folder: z.string(),
+  ext: z.enum(["pdf", "svg"]),
+  sizeBytes: z.number(),
+  mtimeMs: z.number(),
+  hasEdits: z.boolean(),
+  hasBackup: z.boolean(),
+});
+
+export type FigureEntry = z.infer<typeof figureEntrySchema>;
+
+export const sourceMatchSchema = z.object({
+  path: z.string(),
+  score: z.number(),
+  reasons: z.array(z.string()),
+  sampleLines: z.array(z.object({ line: z.number(), text: z.string() })),
+});
+
+export type SourceMatch = z.infer<typeof sourceMatchSchema>;
+
+export const listFiguresRpc = defineRpc({
+  name: "fig.list",
+  input: z.object({
+    workspaceId: z.string(),
+    query: z.string().optional(),
+  }),
+  output: z.object({
+    figures: z.array(figureEntrySchema),
+    total: z.number(),
+  }),
+});
+
+export const inspectFigureRpc = defineRpc({
+  name: "fig.inspect",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    pageIndex: z.number().int().min(0).default(0),
+    dpi: z.number().int().min(72).max(600).default(220),
+  }),
+  output: z.object({
+    path: z.string(),
+    pageCount: z.number(),
+    pageIndex: z.number(),
+    widthPt: z.number(),
+    heightPt: z.number(),
+    imageWidth: z.number(),
+    imageHeight: z.number(),
+    imageDataUri: z.string(),
+    texts: z.array(textElementSchema),
+    regions: z.array(regionCandidateSchema),
+    savedOperations: z.array(editOperationSchema),
+    hasBackup: z.boolean(),
+    sidecarPath: z.string(),
+    sourceMtimeMs: z.number(),
+  }),
+});
+
+export const previewFigureRpc = defineRpc({
+  name: "fig.preview",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    pageIndex: z.number().int().min(0).default(0),
+    dpi: z.number().int().min(72).max(600).default(220),
+    operations: z.array(editOperationSchema),
+  }),
+  output: z.object({
+    imageWidth: z.number(),
+    imageHeight: z.number(),
+    imageDataUri: z.string(),
+    imageBase64: z.string(),
+  }),
+});
+
+export const saveFigureRpc = defineRpc({
+  name: "fig.save",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    pageIndex: z.number().int().min(0).default(0),
+    mode: z.enum(["overwrite", "copy"]).default("overwrite"),
+    operations: z.array(editOperationSchema),
+  }),
+  output: z.object({
+    savedPath: z.string(),
+    backupPath: z.string().nullable(),
+    sidecarPath: z.string(),
+    createdBackup: z.boolean(),
+  }),
+});
+
+export const revertFigureRpc = defineRpc({
+  name: "fig.revert",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+  }),
+  output: z.object({
+    reverted: z.boolean(),
+    path: z.string(),
+  }),
+});
+
+export const findSourcesRpc = defineRpc({
+  name: "fig.sources",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    searchTerms: z.array(z.string()).default([]),
+  }),
+  output: z.object({
+    matches: z.array(sourceMatchSchema),
+  }),
+});
+
+export const savePreviewPngRpc = defineRpc({
+  name: "fig.save_preview",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    imageBase64: z.string(),
+  }),
+  output: z.object({
+    previewPath: z.string(),
+  }),
+});
+
+export const searchFigureAttachmentsRpc = defineRpc({
+  name: "fig.attachments",
+  input: z.object({
+    query: z.string().optional(),
+  }),
+  output: PluginAttachmentSearchPayloadSchema,
+});
