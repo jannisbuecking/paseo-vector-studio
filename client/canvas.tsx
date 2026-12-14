@@ -5,8 +5,6 @@ import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { BBox, EditOperation, RegionCandidate, TextElement } from "../shared/contracts";
 import { localPointInNode } from "./web-gestures";
 
-export type EditorTool = "select" | "add";
-
 export interface SelectionItem {
   kind: "text" | "region" | "added";
   id: string;
@@ -23,7 +21,6 @@ export interface FigureCanvasProps {
   heightPt: number;
   displayWidth: number;
   displayHeight: number;
-  tool: EditorTool;
   showOutlines: boolean;
   texts: readonly TextElement[];
   regions: readonly RegionCandidate[];
@@ -283,7 +280,6 @@ export function FigureCanvas({
   heightPt,
   displayWidth,
   displayHeight,
-  tool,
   showOutlines,
   texts,
   regions,
@@ -350,7 +346,6 @@ export function FigureCanvas({
   }, [regions, operations]);
 
   const latestRef = useRef({
-    tool,
     scaleX,
     scaleY,
     widthPt,
@@ -366,7 +361,6 @@ export function FigureCanvas({
     onDragActiveChange,
   });
   latestRef.current = {
-    tool,
     scaleX,
     scaleY,
     widthPt,
@@ -383,26 +377,19 @@ export function FigureCanvas({
   };
 
   // Background canvas responder:
-  // - "+ Label": tap places a label and opens inline editing immediately
-  // - "Select": drag draws a Figma-style marquee rectangle to select multiple items; tap selects any curve under cursor or clears selection
+  // - Drag on empty space: draws a Figma-style marquee rectangle to multi-select items
+  // - Double-click on empty space: adds a new text label right at that point and opens inline editing
+  // - Single-click: selects any plotted curve under cursor or clears selection
   const canvasShiftRef = useRef(false);
+  const lastBgTapRef = useRef<{ at: number; x: number; y: number }>({ at: 0, x: 0, y: 0 });
   const canvasPan = useMemo(
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: (_, gs) =>
-          latestRef.current.tool === "select" && (Math.abs(gs.dx) > 4 || Math.abs(gs.dy) > 4),
+        onMoveShouldSetPanResponder: (_, gs) => Math.abs(gs.dx) > 4 || Math.abs(gs.dy) > 4,
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: (evt) => {
-          const {
-            tool: curTool,
-            scaleX: sx,
-            scaleY: sy,
-            widthPt: wp,
-            heightPt: hp,
-            onAddTextAt: addAt,
-            onDragActiveChange: setDragging,
-          } = latestRef.current;
+          const { onDragActiveChange: setDragging } = latestRef.current;
           const ne = evt.nativeEvent as unknown as {
             locationX: number;
             locationY: number;
@@ -414,17 +401,10 @@ export function FigureCanvas({
           const pt = localPointInNode(canvasNodeRef.current, ne);
           const lx = clamp(pt.x, 0, latestRef.current.displayWidth);
           const ly = clamp(pt.y, 0, latestRef.current.displayHeight);
-          if (curTool === "add") {
-            const xPt = clamp(lx / sx, 2, wp - 2);
-            const yPt = clamp(ly / sy, 6, hp - 2);
-            addAt(Math.round(xPt * 10) / 10, Math.round(yPt * 10) / 10);
-          } else {
-            setDragging?.(true);
-            setMarquee({ startX: lx, startY: ly, curX: lx, curY: ly });
-          }
+          setDragging?.(true);
+          setMarquee({ startX: lx, startY: ly, curX: lx, curY: ly });
         },
         onPanResponderMove: (_, gs) => {
-          if (latestRef.current.tool !== "select") return;
           const { displayWidth: dw, displayHeight: dh } = latestRef.current;
           setMarquee((prev) =>
             prev
@@ -438,12 +418,13 @@ export function FigureCanvas({
         },
         onPanResponderRelease: (_, gs) => {
           latestRef.current.onDragActiveChange?.(false);
-          if (latestRef.current.tool !== "select") return;
           setMarquee((prev) => {
             if (!prev) return null;
             const {
               scaleX: sx,
               scaleY: sy,
+              widthPt: wp,
+              heightPt: hp,
               displayWidth: dw,
               displayHeight: dh,
               allRegions: regs,
@@ -451,6 +432,7 @@ export function FigureCanvas({
               onMarqueeSelect: marqueeSel,
               onSelectItem: selItem,
               onClearSelection: clearSel,
+              onAddTextAt: addAt,
             } = latestRef.current;
             const endX = clamp(prev.startX + gs.dx, 0, dw);
             const endY = clamp(prev.startY + gs.dy, 0, dh);
@@ -459,6 +441,7 @@ export function FigureCanvas({
             const x1 = Math.max(prev.startX, endX) / sx;
             const y1 = Math.max(prev.startY, endY) / sy;
             if (x1 - x0 >= 8 && y1 - y0 >= 8) {
+              lastBgTapRef.current = { at: 0, x: 0, y: 0 };
               marqueeSel([
                 Math.round(x0 * 10) / 10,
                 Math.round(y0 * 10) / 10,
@@ -466,12 +449,26 @@ export function FigureCanvas({
                 Math.round(y1 * 10) / 10,
               ]);
             } else {
-              // Tap on background: check if user clicked directly on a plotted data series curve!
-              const curveHit = hitTestCurve(prev.startX / sx, prev.startY / sy, regs, opsMap);
+              const xPt = clamp(prev.startX / sx, 2, wp - 2);
+              const yPt = clamp(prev.startY / sy, 6, hp - 2);
+              const curveHit = hitTestCurve(xPt, yPt, regs, opsMap);
               if (curveHit) {
+                lastBgTapRef.current = { at: 0, x: 0, y: 0 };
                 selItem({ kind: "region", id: curveHit.id }, canvasShiftRef.current);
               } else {
-                clearSel();
+                const now = Date.now();
+                const last = lastBgTapRef.current;
+                if (
+                  !canvasShiftRef.current &&
+                  now - last.at < 380 &&
+                  Math.hypot(prev.startX - last.x, prev.startY - last.y) < 14
+                ) {
+                  lastBgTapRef.current = { at: 0, x: 0, y: 0 };
+                  addAt(Math.round(xPt * 10) / 10, Math.round(yPt * 10) / 10);
+                } else {
+                  lastBgTapRef.current = { at: now, x: prev.startX, y: prev.startY };
+                  clearSel();
+                }
               }
             }
             return null;
@@ -529,8 +526,7 @@ export function FigureCanvas({
       </View>
 
       {/* Non-text Graphic Elements: Legends, Bars, Shapes, Brackets, Error Bars, Axis Lines, Images, & Selected Curves */}
-      {tool === "select" &&
-        allRegions.map((reg) => {
+      {allRegions.map((reg) => {
           const item: SelectionItem = { kind: "region", id: reg.id };
           const op = opById.get(reg.id);
           const isSelected = selectedKeys.has(selectionKey(item));
@@ -609,8 +605,7 @@ export function FigureCanvas({
         })}
 
       {/* Text Labels & Headings */}
-      {tool === "select" &&
-        texts.map((t) => {
+      {texts.map((t) => {
           const item: SelectionItem = { kind: "text", id: t.id };
           const op = opById.get(t.id);
           const isSelected = selectedKeys.has(selectionKey(item));

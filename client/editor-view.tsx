@@ -27,7 +27,7 @@ import {
   type SyncAgentsApi,
   type WorkspaceAgentInfo,
 } from "./agent-sync";
-import { FigureCanvas, selectionKey, type EditorTool, type SelectionItem } from "./canvas";
+import { FigureCanvas, selectionKey, type SelectionItem } from "./canvas";
 import { attachKeyboardShortcuts, attachTrackpadGestures, setWebScrollLocked } from "./web-gestures";
 import {
   applyGroupDelete,
@@ -44,92 +44,202 @@ import {
 
 export const FIGURE_ATTACHMENT_SOURCE_ID = "figure-edits";
 
-const DEFAULT_COLOR_SWATCHES = ["#111111", "#3c5488", "#00a087", "#e64b35", "#e69f00", "#8491b4", "#666666"] as const;
+const STANDARD_COLOR_SWATCHES = [
+  "#000000",
+  "#4b5563",
+  "#9ca3af",
+  "#ffffff",
+  "#dc2626",
+  "#ea580c",
+  "#e69f00",
+  "#16a34a",
+  "#00a087",
+  "#2563eb",
+  "#3c5488",
+  "#7c3aed",
+] as const;
+
+const EXTENDED_PALETTE_SWATCHES = [
+  "#111827", "#374151", "#6b7280", "#d1d5db", "#f3f4f6", "#7f1d1d",
+  "#b91c1c", "#ef4444", "#f87171", "#fca5a5", "#7c2d12", "#c2410c",
+  "#f97316", "#fb923c", "#f59e0b", "#eab308", "#facc15", "#fde047",
+  "#14532d", "#15803d", "#22c55e", "#4ade80", "#115e59", "#0d9488",
+  "#14b8a6", "#2dd4bf", "#0c4a6e", "#0284c7", "#38bdf8", "#1e3a8a",
+  "#1d4ed8", "#60a5fa", "#4c1d95", "#6d28d9", "#a855f7", "#db2777",
+] as const;
 
 function ColorPickerRow({
-  label,
   activeColor,
   documentColors,
+  customColors,
+  onAddCustomColor,
   theme,
   onSelect,
 }: {
-  label: string;
   activeColor: string;
   documentColors: readonly string[];
+  customColors: readonly string[];
+  onAddCustomColor: (hex: string) => void;
   theme: PluginHostProps["theme"];
   onSelect: (hex: string) => void;
 }) {
-  const [hexDraft, setHexDraft] = useState(activeColor || "#111111");
+  const [hexDraft, setHexDraft] = useState(activeColor || "#000000");
   const [focused, setFocused] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
-    if (!focused) setHexDraft(activeColor || "#111111");
+    if (!focused) setHexDraft(activeColor || "#000000");
   }, [activeColor, focused]);
-
-  const swatches = useMemo(() => {
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    for (const c of [...documentColors, ...DEFAULT_COLOR_SWATCHES]) {
-      const norm = c.trim().toLowerCase();
-      if (!/^#[0-9a-f]{6}$/.test(norm) || seen.has(norm)) continue;
-      seen.add(norm);
-      merged.push(norm);
-      if (merged.length >= 12) break;
-    }
-    return merged;
-  }, [documentColors]);
 
   const commitHex = () => {
     setFocused(false);
-    const cleaned = hexDraft.trim().startsWith("#") ? hexDraft.trim() : `#${hexDraft.trim()}`;
+    const raw = hexDraft.trim();
+    const cleaned = raw.startsWith("#") ? raw : `#${raw}`;
     if (/^#[0-9a-fA-F]{6}$/.test(cleaned)) {
-      onSelect(cleaned.toLowerCase());
+      const norm = cleaned.toLowerCase();
+      onAddCustomColor(norm);
+      onSelect(norm);
     } else {
-      setHexDraft(activeColor || "#111111");
+      setHexDraft(activeColor || "#000000");
     }
   };
 
   const normActive = activeColor.toLowerCase();
 
+  const renderSwatch = (hex: string, keyPrefix: string) => (
+    <Pressable
+      key={`${keyPrefix}_${hex}`}
+      accessibilityLabel={`Color ${hex}`}
+      onPress={() => onSelect(hex)}
+      style={{
+        width: 20,
+        height: 20,
+        borderRadius: 10,
+        backgroundColor: hex,
+        borderWidth: normActive === hex ? 2 : 1,
+        borderColor: normActive === hex ? theme.colors.accent : theme.colors.border,
+      }}
+    />
+  );
+
   return (
-    <View style={{ gap: 5 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        {swatches.map((hex) => (
+    <View style={{ gap: 8 }}>
+      {/* Section 1: All colors extracted from the current PDF */}
+      {documentColors.length > 0 && (
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+            PDF colors ({documentColors.length})
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {documentColors.map((hex) => renderSwatch(hex, "pdf"))}
+          </View>
+        </View>
+      )}
+
+      {/* Section 2: 12 Standard colors + custom added colors + Palette + #hex input */}
+      <View style={{ gap: 5 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+          Standard colors
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {STANDARD_COLOR_SWATCHES.map((hex) => renderSwatch(hex, "std"))}
+          {customColors
+            .filter((c) => !(STANDARD_COLOR_SWATCHES as readonly string[]).includes(c))
+            .map((hex) => renderSwatch(hex, "cust"))}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2 }}>
           <Pressable
-            key={hex}
-            onPress={() => onSelect(hex)}
+            onPress={() => setPaletteOpen((v) => !v)}
             style={{
-              width: 20,
-              height: 20,
-              borderRadius: 10,
-              backgroundColor: hex,
-              borderWidth: normActive === hex ? 2 : 1,
-              borderColor: normActive === hex ? theme.colors.accent : theme.colors.border,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 5,
+              borderWidth: 1,
+              borderColor: paletteOpen ? theme.colors.accent : theme.colors.border,
+              backgroundColor: paletteOpen ? theme.colors.accent : theme.colors.surface0,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "600",
+                color: paletteOpen ? theme.colors.accentForeground : theme.colors.foreground,
+              }}
+            >
+              {paletteOpen ? "Hide Palette" : "+ Palette"}
+            </Text>
+          </Pressable>
+
+          <TextInput
+            value={hexDraft}
+            onFocus={() => setFocused(true)}
+            onChangeText={setHexDraft}
+            onBlur={commitHex}
+            onSubmitEditing={commitHex}
+            placeholder="#000000"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={{
+              width: 74,
+              color: theme.colors.foreground,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: focused ? theme.colors.accent : theme.colors.border,
+              borderRadius: 5,
+              paddingHorizontal: 6,
+              paddingVertical: 3,
+              fontSize: 11,
+              fontFamily: "monospace",
             }}
           />
-        ))}
-        <TextInput
-          value={hexDraft}
-          onFocus={() => setFocused(true)}
-          onChangeText={setHexDraft}
-          onBlur={commitHex}
-          onSubmitEditing={commitHex}
-          placeholder="#3c5488"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          style={{
-            width: 68,
-            color: theme.colors.foreground,
-            backgroundColor: theme.colors.surface0,
-            borderWidth: 1,
-            borderColor: focused ? theme.colors.accent : theme.colors.border,
-            borderRadius: 5,
-            paddingHorizontal: 5,
-            paddingVertical: 2,
-            fontSize: 11,
-            fontFamily: "monospace",
-          }}
-        />
+          <Pressable
+            onPress={commitHex}
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 4,
+              borderRadius: 5,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>Apply</Text>
+          </Pressable>
+        </View>
+
+        {paletteOpen && (
+          <View
+            style={{
+              padding: 8,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 5,
+            }}
+          >
+            {EXTENDED_PALETTE_SWATCHES.map((hex) => (
+              <Pressable
+                key={`ext_${hex}`}
+                accessibilityLabel={`Pick ${hex}`}
+                onPress={() => {
+                  onAddCustomColor(hex);
+                  onSelect(hex);
+                }}
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: 4,
+                  backgroundColor: hex,
+                  borderWidth: normActive === hex ? 2 : 1,
+                  borderColor: normActive === hex ? theme.colors.accent : theme.colors.border,
+                }}
+              />
+            ))}
+          </View>
+        )}
       </View>
     </View>
   );
@@ -271,11 +381,15 @@ export function FigureEditorView({
   const savePreviewPng = useRpc(savePreviewPngRpc);
 
   const [pageIndex, setPageIndex] = useState(0);
-  const [tool, setTool] = useState<EditorTool>("select");
   const [showOutlines, setShowOutlines] = useState(true);
   const [zoom, setZoom] = useState(1.0);
   const [nudgeStep, setNudgeStep] = useState<number>(4);
   const [saveMode, setSaveMode] = useState<"overwrite" | "copy">("overwrite");
+  const [customColors, setCustomColors] = useState<string[]>([]);
+  const addCustomColor = useCallback((hex: string) => {
+    const norm = hex.trim().toLowerCase();
+    setCustomColors((prev) => (prev.includes(norm) ? prev : [...prev.slice(-11), norm]));
+  }, []);
   const [canvasViewportNode, setCanvasViewportNode] = useState<unknown>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(320);
@@ -628,7 +742,6 @@ export function FigureEditorView({
       ]);
       setSelections([{ kind: "added", id }]);
       setInlineEditTarget({ kind: "added", id });
-      setTool("select");
       setInspectorTab("selected");
     },
     [commitOps],
@@ -1221,14 +1334,14 @@ export function FigureEditorView({
       .slice(0, 40);
   }, [allRegions, elementSearch]);
 
-  // Extract distinct non-white colors already used in this PDF so Recolor suggests the figure's own palette first
+  // Extract ALL distinct colors already used in the current PDF
   const documentColors = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
     const add = (c?: string | null) => {
       if (!c) return;
       const norm = c.trim().toLowerCase();
-      if (!/^#[0-9a-f]{6}$/.test(norm) || norm === "#ffffff" || seen.has(norm)) return;
+      if (!/^#[0-9a-f]{6}$/.test(norm) || seen.has(norm)) return;
       seen.add(norm);
       out.push(norm);
     };
@@ -1239,7 +1352,7 @@ export function FigureEditorView({
     for (const t of fig?.texts ?? []) {
       add(t.color);
     }
-    return out.slice(0, 8);
+    return out;
   }, [fig]);
 
   const isWide = !layout.compact && winWidth >= 900;
@@ -1364,15 +1477,8 @@ export function FigureEditorView({
           )}
         </View>
 
-        {/* Center: Clean Select / + Label / Outlines / Zoom */}
+        {/* Center: Outlines & Zoom */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <Pressable style={pill(tool === "select")} onPress={() => setTool("select")}>
-            <Text style={pillText(tool === "select")}>Select</Text>
-          </Pressable>
-          <Pressable style={pill(tool === "add")} onPress={() => setTool("add")}>
-            <Text style={pillText(tool === "add")}>+ Label</Text>
-          </Pressable>
-
           <Pressable style={pill(showOutlines)} onPress={() => setShowOutlines((v) => !v)}>
             <Text style={pillText(showOutlines)}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text>
           </Pressable>
@@ -1464,7 +1570,6 @@ export function FigureEditorView({
                 heightPt={fig.heightPt}
                 displayWidth={displayWidth}
                 displayHeight={displayHeight}
-                tool={tool}
                 showOutlines={showOutlines}
                 texts={fig.texts}
                 regions={allRegions}
@@ -1497,7 +1602,6 @@ export function FigureEditorView({
                   heightPt={fig.heightPt}
                   displayWidth={displayWidth}
                   displayHeight={displayHeight}
-                  tool={tool}
                   showOutlines={showOutlines}
                   texts={fig.texts}
                   regions={allRegions}
@@ -1838,11 +1942,12 @@ export function FigureEditorView({
                           </Pressable>
                         </View>
 
-                        {/* Color swatches (figure's own palette + Nature palette + custom hex) */}
+                        {/* Two-section Color Picker: PDF colors + 12 Standard colors + Palette + #hex */}
                         <ColorPickerRow
-                          label="Color (figure palette + custom hex):"
                           activeColor={selectedTextOp?.kind === "edit_text" ? selectedTextOp.color : selectedText.color}
                           documentColors={documentColors}
+                          customColors={customColors}
+                          onAddCustomColor={addCustomColor}
                           theme={theme}
                           onSelect={(hex) => upsertTextEdit(selectedText, { color: hex })}
                         />
@@ -1976,13 +2081,14 @@ export function FigureEditorView({
                           selectedRegion.elementType === "curve" ||
                           selectedRegion.elementType === "bracket") && (
                           <ColorPickerRow
-                            label="Recolor (figure palette + custom hex):"
                             activeColor={
                               selectedRegionOp?.kind === "move_region"
                                 ? (selectedRegionOp.recolorHex ?? selectedRegion.fillColor ?? selectedRegion.strokeColor ?? "#111111")
                                 : (selectedRegion.fillColor ?? selectedRegion.strokeColor ?? "#111111")
                             }
                             documentColors={documentColors}
+                            customColors={customColors}
+                            onAddCustomColor={addCustomColor}
                             theme={theme}
                             onSelect={(hex) => upsertRegionEdit(selectedRegion, { recolorHex: hex })}
                           />
@@ -2122,6 +2228,20 @@ export function FigureEditorView({
                         <Text style={pillText(selectedAddedOp.bold)}>B</Text>
                       </Pressable>
                     </View>
+                    <ColorPickerRow
+                      activeColor={selectedAddedOp.color}
+                      documentColors={documentColors}
+                      customColors={customColors}
+                      onAddCustomColor={addCustomColor}
+                      theme={theme}
+                      onSelect={(hex) =>
+                        commitOps((prev) =>
+                          prev.map((op) =>
+                            op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, color: hex } : op,
+                          ),
+                        )
+                      }
+                    />
                     <View style={{ flexDirection: "row", gap: 6 }}>
                       <Pressable style={pill(false)} onPress={() => handleMoveAddedText(selectedAddedOp.id, -nudgeStep, 0)}>
                         <Text style={pillText(false)}>←</Text>
@@ -2215,7 +2335,6 @@ export function FigureEditorView({
                       <Pressable
                         style={{ flex: 1 }}
                         onPress={() => {
-                          setTool("select");
                           if (op.kind === "delete_text" || op.kind === "edit_text") {
                             setSelections([{ kind: "text", id: op.id }]);
                           } else if (op.kind === "move_region" || op.kind === "delete_region") {
@@ -2280,7 +2399,6 @@ export function FigureEditorView({
                         >
                           <Pressable
                             onPress={() => {
-                              setTool("select");
                               handleSelectItem(item, false);
                             }}
                             style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}
@@ -2309,7 +2427,6 @@ export function FigureEditorView({
                           <Pressable
                             style={pill(isSel)}
                             onPress={() => {
-                              setTool("select");
                               handleSelectItem(item, true);
                             }}
                           >
@@ -2342,7 +2459,6 @@ export function FigureEditorView({
                     >
                       <Pressable
                         onPress={() => {
-                          setTool("select");
                           handleSelectItem(item, false);
                         }}
                         style={{ flex: 1 }}
@@ -2357,7 +2473,6 @@ export function FigureEditorView({
                       <Pressable
                         style={pill(isSel)}
                         onPress={() => {
-                          setTool("select");
                           handleSelectItem(item, true);
                         }}
                       >
@@ -2550,8 +2665,8 @@ export function FigureEditorView({
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Editing on the Canvas</Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
               • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click any text</Text> to edit it directly on the figure (Enter to finish, Esc to close).{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Click & drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it.{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>+ Label</Text> lets you click anywhere on the figure and type a new label right in place.
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click empty space</Text> anywhere on the PDF to add and type a new label right in place.{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Click & drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it.
             </Text>
 
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Multi-Select & Alignment</Text>
