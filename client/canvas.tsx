@@ -3,7 +3,7 @@ import { Image, PanResponder, Platform, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { BBox, EditOperation, RegionCandidate, TextElement } from "../shared/contracts";
-import { attachWebMarquee, localPointInNode } from "./web-gestures";
+import { attachWebMarquee, localPointInNode, markWebHitbox } from "./web-gestures";
 
 export interface SelectionItem {
   kind: "text" | "region" | "added";
@@ -235,8 +235,11 @@ function DraggableHitbox({
       ? `${liveDx / scaleX >= 0 ? "+" : ""}${(liveDx / scaleX).toFixed(1)}, ${liveDy / scaleY >= 0 ? "+" : ""}${(liveDy / scaleY).toFixed(1)} pt`
       : badgeText;
 
+  const setHitboxRef = useMemo(() => (node: unknown) => markWebHitbox(node, "hitbox"), []);
+
   return (
     <View
+      ref={setHitboxRef}
       testID="pdf-hitbox"
       {...pan.panHandlers}
       style={{
@@ -303,6 +306,7 @@ export function FigureCanvas({
   const scaleX = displayWidth / Math.max(1, widthPt);
   const scaleY = displayHeight / Math.max(1, heightPt);
   const canvasNodeRef = useRef<View>(null);
+  const hitboxDraggingRef = useRef(false);
   const [marquee, setMarquee] = useState<MarqueeState | null>(null);
   const [groupDrag, setGroupDrag] = useState<{ dxPx: number; dyPx: number } | null>(null);
 
@@ -516,6 +520,7 @@ export function FigureCanvas({
     if (!host) return;
     return attachWebMarquee(host, {
       getCanvasNode: () => canvasNodeRef.current,
+      isBlocked: () => hitboxDraggingRef.current,
       onStart: (x, y) => {
         const { displayWidth: dw, displayHeight: dh, onDragActiveChange: setDragging } = latestRef.current;
         const cx = clamp(x, 0, dw);
@@ -615,6 +620,10 @@ export function FigureCanvas({
       </View>
 
       {/* Non-text Graphic Elements: Legends, Bars, Shapes, Brackets, Error Bars, Axis Lines, Images, & Selected Curves */}
+      <View
+        pointerEvents={marquee !== null ? "none" : "box-none"}
+        style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}
+      >
       {allRegions.map((reg) => {
           const item: SelectionItem = { kind: "region", id: reg.id };
           const op = opById.get(reg.id);
@@ -680,9 +689,14 @@ export function FigureCanvas({
               badgeText={isDeleted ? `Deleted ${reg.elementType}` : isSelected && selections.length === 1 ? reg.elementType : undefined}
               badgeColor={isDeleted ? "#dc2626" : "#0d9488"}
               onTap={(shift) => onSelectItem(item, shift)}
-              onDragStart={() => onDragActiveChange?.(true)}
+              onDragStart={() => {
+                hitboxDraggingRef.current = true;
+                setMarquee(null);
+                onDragActiveChange?.(true);
+              }}
               onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
               onDragEnd={(dxPt, dyPt) => {
+                hitboxDraggingRef.current = false;
                 setGroupDrag(null);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
@@ -756,6 +770,7 @@ export function FigureCanvas({
             return (
               <View
                 key={`inline_${t.id}`}
+                ref={(node) => markWebHitbox(node, "inline")}
                 testID="pdf-inline-input"
                 style={{
                   position: "absolute",
@@ -817,9 +832,14 @@ export function FigureCanvas({
               badgeColor="#2563eb"
               onTap={(shift) => onSelectItem(item, shift)}
               onDoubleTap={!isDeleted ? () => onStartInlineEdit({ kind: "text", id: t.id }) : undefined}
-              onDragStart={() => onDragActiveChange?.(true)}
+              onDragStart={() => {
+                hitboxDraggingRef.current = true;
+                setMarquee(null);
+                onDragActiveChange?.(true);
+              }}
               onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
               onDragEnd={(dxPt, dyPt) => {
+                hitboxDraggingRef.current = false;
                 setGroupDrag(null);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
@@ -852,6 +872,7 @@ export function FigureCanvas({
           return (
             <View
               key={`inline_${op.id}`}
+              ref={(node) => markWebHitbox(node, "inline")}
               testID="pdf-inline-input"
               style={{
                 position: "absolute",
@@ -913,9 +934,14 @@ export function FigureCanvas({
             badgeColor="#7c3aed"
             onTap={(shift) => onSelectItem(item, shift)}
             onDoubleTap={() => onStartInlineEdit({ kind: "added", id: op.id })}
-            onDragStart={() => onDragActiveChange?.(true)}
+            onDragStart={() => {
+              hitboxDraggingRef.current = true;
+              setMarquee(null);
+              onDragActiveChange?.(true);
+            }}
             onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
             onDragEnd={(dxPt, dyPt) => {
+              hitboxDraggingRef.current = false;
               setGroupDrag(null);
               onDragActiveChange?.(false);
               if (dxPt !== 0 || dyPt !== 0) {
@@ -927,6 +953,7 @@ export function FigureCanvas({
       })}
 
       {/* Live Figma-style marquee selection rectangle */}
+      </View>
       {marqueeActive && marqueeBoxPx && (
         <View
           pointerEvents="none"

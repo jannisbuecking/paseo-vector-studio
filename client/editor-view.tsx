@@ -28,7 +28,15 @@ import {
   type WorkspaceAgentInfo,
 } from "./agent-sync";
 import { FigureCanvas, selectionKey, type SelectionItem } from "./canvas";
-import { attachKeyboardShortcuts, attachTrackpadGestures, setWebScrollLocked } from "./web-gestures";
+import {
+  attachKeyboardShortcuts,
+  attachTrackpadGestures,
+  attachWebHover,
+  setWebCursor,
+  setWebScrollLocked,
+  setWebTitle,
+  styleWebTooltip,
+} from "./web-gestures";
 import {
   applyGroupDelete,
   applyItemDeltas,
@@ -354,6 +362,71 @@ function NumericBox({
         }}
       />
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{unit}</Text>
+    </View>
+  );
+}
+
+function ToolbarIconBtn({
+  tooltip,
+  disabled,
+  style,
+  theme,
+  onPress,
+  children,
+}: {
+  tooltip: string;
+  disabled?: boolean;
+  style: object | object[];
+  theme: PluginHostProps["theme"];
+  onPress: () => void;
+  children: React.ReactNode;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [hostNode, setHostNode] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (!hostNode) return;
+    setWebTitle(hostNode, tooltip);
+    return attachWebHover(hostNode, setHovered);
+  }, [hostNode, tooltip]);
+
+  return (
+    <View
+      ref={setHostNode}
+      style={{ position: "relative", zIndex: hovered ? 200 : 1 }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={tooltip}
+        disabled={disabled}
+        onPress={onPress}
+        style={style}
+      >
+        {children}
+      </Pressable>
+      {hovered && (
+        <View
+          ref={styleWebTooltip}
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            top: "100%",
+            right: 0,
+            marginTop: 5,
+            backgroundColor: theme.colors.surface2 ?? "#1e293b",
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            borderRadius: 5,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            zIndex: 300,
+          }}
+        >
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+            {tooltip}
+          </Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -1463,150 +1536,161 @@ export function FigureEditorView({
       : (selectedText ? defaultAlignFor(selectedText) : "left");
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {/* Top Toolbar */}
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
-          borderBottomWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-        }}
-      >
-        {/* Left: Navigation & File title */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
-          {onBack && (
-            <Pressable style={pill(false)} onPress={onBack}>
-              <Text style={pillText(false)}>← PDFs</Text>
-            </Pressable>
-          )}
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", maxWidth: 200 }}>
-            {basenameOf(path)}
-          </Text>
-          {fig.pageCount > 1 && (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Pressable style={pill(false)} disabled={pageIndex <= 0} onPress={() => setPageIndex((p) => Math.max(0, p - 1))}>
-                <Text style={pillText(false)}>‹</Text>
+    <View style={{ flex: 1, flexDirection: isWide ? "row" : "column", backgroundColor: theme.colors.surface0 }}>
+      {/* Left / Main Column: Canvas Toolbar (PanelRight moves with the sidebar edge!) + Scrollable Canvas */}
+      <View style={{ flex: 1, minWidth: 0 }}>
+        {/* Canvas Toolbar */}
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderBottomWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            zIndex: 100,
+          }}
+        >
+          {/* Left: Navigation & File title */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+            {onBack && (
+              <Pressable style={pill(false)} onPress={onBack}>
+                <Text style={pillText(false)}>← PDFs</Text>
               </Pressable>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                {pageIndex + 1}/{fig.pageCount}
-              </Text>
-              <Pressable
+            )}
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", maxWidth: 190 }}>
+              {basenameOf(path)}
+            </Text>
+            {fig.pageCount > 1 && (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Pressable style={pill(false)} disabled={pageIndex <= 0} onPress={() => setPageIndex((p) => Math.max(0, p - 1))}>
+                  <Text style={pillText(false)}>‹</Text>
+                </Pressable>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {pageIndex + 1}/{fig.pageCount}
+                </Text>
+                <Pressable
+                  style={pill(false)}
+                  disabled={pageIndex >= fig.pageCount - 1}
+                  onPress={() => setPageIndex((p) => Math.min(fig.pageCount - 1, p + 1))}
+                >
+                  <Text style={pillText(false)}>›</Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+
+          {/* Center: Outlines & Zoom */}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <Pressable style={pill(showOutlines)} onPress={() => setShowOutlines((v) => !v)}>
+              <Text style={pillText(showOutlines)}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text>
+            </Pressable>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+              <ToolbarIconBtn
+                tooltip="Zoom out (⌘−)"
                 style={pill(false)}
-                disabled={pageIndex >= fig.pageCount - 1}
-                onPress={() => setPageIndex((p) => Math.min(fig.pageCount - 1, p + 1))}
+                theme={theme}
+                onPress={() => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100))}
               >
-                <Text style={pillText(false)}>›</Text>
-              </Pressable>
+                <Text style={pillText(false)}>−</Text>
+              </ToolbarIconBtn>
+              <ToolbarIconBtn tooltip="Reset zoom (⌘0)" style={pill(false)} theme={theme} onPress={() => setZoom(1.0)}>
+                <Text style={pillText(false)}>{Math.round(zoom * 100)}%</Text>
+              </ToolbarIconBtn>
+              <ToolbarIconBtn
+                tooltip="Zoom in (⌘+)"
+                style={pill(false)}
+                theme={theme}
+                onPress={() => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100))}
+              >
+                <Text style={pillText(false)}>+</Text>
+              </ToolbarIconBtn>
             </View>
-          )}
-        </View>
+          </View>
 
-        {/* Center: Outlines & Zoom */}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <Pressable style={pill(showOutlines)} onPress={() => setShowOutlines((v) => !v)}>
-            <Text style={pillText(showOutlines)}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text>
-          </Pressable>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-            <Pressable style={pill(false)} onPress={() => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100))}>
-              <Text style={pillText(false)}>−</Text>
+          {/* Right: Undo/Redo, Reload, Save & Save As, Sync to Code, Help, and Moving Paseo Sidebar Toggle */}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <ToolbarIconBtn
+              tooltip="Undo (⌘Z)"
+              disabled={!undoStack.length}
+              style={[pill(false), { paddingHorizontal: 7, opacity: undoStack.length ? 1 : 0.35 }]}
+              theme={theme}
+              onPress={handleUndo}
+            >
+              <Icon name="Undo2" size={15} color={theme.colors.foreground} />
+            </ToolbarIconBtn>
+            <ToolbarIconBtn
+              tooltip="Redo (⇧⌘Z)"
+              disabled={!redoStack.length}
+              style={[pill(false), { paddingHorizontal: 7, opacity: redoStack.length ? 1 : 0.35 }]}
+              theme={theme}
+              onPress={handleRedo}
+            >
+              <Icon name="Redo2" size={15} color={theme.colors.foreground} />
+            </ToolbarIconBtn>
+            <ToolbarIconBtn
+              tooltip="Reload PDF from disk"
+              style={[pill(false), { paddingHorizontal: 7 }]}
+              theme={theme}
+              onPress={() => void inspectQuery.refetch()}
+            >
+              <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
+            </ToolbarIconBtn>
+            <ToolbarIconBtn
+              tooltip="Save PDF (⌘S)"
+              disabled={saving}
+              style={[pill(false, dirty ? "success" : undefined), { paddingHorizontal: 7, opacity: saving ? 0.5 : 1 }]}
+              theme={theme}
+              onPress={() => void handleSave()}
+            >
+              <Icon name="Save" size={15} color={dirty ? "#059669" : theme.colors.foreground} />
+            </ToolbarIconBtn>
+            <ToolbarIconBtn
+              tooltip="Save As (⇧⌘S)"
+              disabled={saving}
+              style={[pill(false), { paddingHorizontal: 7, flexDirection: "row", alignItems: "center", gap: 4, opacity: saving ? 0.5 : 1 }]}
+              theme={theme}
+              onPress={openSaveAsModal}
+            >
+              <Icon name="FileOutput" size={14} color={theme.colors.foreground} />
+              <Text style={pillText(false)}>Save As</Text>
+            </ToolbarIconBtn>
+            <Pressable
+              style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
+              disabled={operations.length === 0}
+              onPress={openSyncModal}
+            >
+              <Text style={pillText(true)}>Sync to Code ({operations.length})</Text>
             </Pressable>
-            <Pressable style={pill(false)} onPress={() => setZoom(1.0)}>
-              <Text style={pillText(false)}>{Math.round(zoom * 100)}%</Text>
-            </Pressable>
-            <Pressable style={pill(false)} onPress={() => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100))}>
-              <Text style={pillText(false)}>+</Text>
-            </Pressable>
+            <ToolbarIconBtn
+              tooltip="Help & Shortcuts"
+              style={[pill(helpOpen), { paddingHorizontal: 8 }]}
+              theme={theme}
+              onPress={() => setHelpOpen(true)}
+            >
+              <Text style={pillText(helpOpen)}>?</Text>
+            </ToolbarIconBtn>
+            <ToolbarIconBtn
+              tooltip={sidebarOpen ? "Hide Inspector" : "Show Inspector"}
+              style={[pill(false), { paddingHorizontal: 7, justifyContent: "center", alignItems: "center" }]}
+              theme={theme}
+              onPress={() => setSidebarOpen((v) => !v)}
+            >
+              <Icon
+                name="PanelRight"
+                size={15}
+                color={sidebarOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
+              />
+            </ToolbarIconBtn>
           </View>
         </View>
 
-        {/* Right: Undo/Redo icons, Reload icon, Save & Save As icons, Sync to Code, Help, Paseo Sidebar Toggle */}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Undo (Cmd+Z)"
-            style={[pill(false), { paddingHorizontal: 7, opacity: undoStack.length ? 1 : 0.35 }]}
-            disabled={!undoStack.length}
-            onPress={handleUndo}
-          >
-            <Icon name="Undo2" size={15} color={theme.colors.foreground} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Redo (Shift+Cmd+Z)"
-            style={[pill(false), { paddingHorizontal: 7, opacity: redoStack.length ? 1 : 0.35 }]}
-            disabled={!redoStack.length}
-            onPress={handleRedo}
-          >
-            <Icon name="Redo2" size={15} color={theme.colors.foreground} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Reload PDF from disk"
-            style={[pill(false), { paddingHorizontal: 7 }]}
-            onPress={() => void inspectQuery.refetch()}
-          >
-            <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Save PDF (Cmd+S)"
-            style={[pill(false, dirty ? "success" : undefined), { paddingHorizontal: 7, opacity: saving ? 0.5 : 1 }]}
-            disabled={saving}
-            onPress={() => void handleSave()}
-          >
-            <Icon name="Save" size={15} color={dirty ? "#059669" : theme.colors.foreground} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Save As (Shift+Cmd+S)"
-            style={[pill(false), { paddingHorizontal: 7, flexDirection: "row", alignItems: "center", gap: 4, opacity: saving ? 0.5 : 1 }]}
-            disabled={saving}
-            onPress={openSaveAsModal}
-          >
-            <Icon name="FileOutput" size={14} color={theme.colors.foreground} />
-            <Text style={pillText(false)}>Save As</Text>
-          </Pressable>
-          <Pressable
-            style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
-            disabled={operations.length === 0}
-            onPress={openSyncModal}
-          >
-            <Text style={pillText(true)}>Sync to Code ({operations.length})</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="PDF Editor help and shortcuts"
-            style={[pill(helpOpen), { paddingHorizontal: 8 }]}
-            onPress={() => setHelpOpen(true)}
-          >
-            <Text style={pillText(helpOpen)}>?</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={sidebarOpen ? "Hide Inspector sidebar" : "Show Inspector sidebar"}
-            style={[pill(false), { paddingHorizontal: 7, justifyContent: "center", alignItems: "center" }]}
-            onPress={() => setSidebarOpen((v) => !v)}
-          >
-            <Icon
-              name="PanelRight"
-              size={15}
-              color={sidebarOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
-            />
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Main Workspace: Interactive Canvas + Collapsible Inspector */}
-      <View style={{ flex: 1, flexDirection: isWide ? "row" : "column" }}>
-        {/* Canvas Area: single native 2D scrollable viewport on web (smooth horizontal + vertical macOS trackpad swipe + pinch zoom) */}
+        {/* Canvas Area: single native 2D scrollable viewport on web */}
         <View ref={setCanvasViewportNode} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
           {Platform.OS === "web" ? (
             <View
@@ -1683,10 +1767,12 @@ export function FigureEditorView({
             </ScrollView>
           )}
         </View>
+      </View>
 
-        {/* Draggable Sidebar Resize Handle (desktop / wide layout) */}
+      {/* Draggable Sidebar Resize Handle (desktop / wide layout) */}
         {sidebarOpen && isWide && (
           <View
+            ref={(node) => setWebCursor(node, "col-resize")}
             {...sidebarResizePan.panHandlers}
             accessibilityLabel="Resize sidebar"
             style={{
@@ -2542,7 +2628,6 @@ export function FigureEditorView({
           </ScrollView>
         </View>
         )}
-      </View>
 
       {/* Sync to Code Modal */}
       <Modal

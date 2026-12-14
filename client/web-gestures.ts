@@ -49,16 +49,70 @@ interface DomElementLike {
   tagName?: string;
   parentElement?: DomElementLike | null;
   getAttribute?(name: string): string | null;
+  setAttribute?(name: string, value: string): void;
+  title?: string;
   style?: {
     overflow?: string;
     overflowX?: string;
     overflowY?: string;
     overscrollBehavior?: string;
     userSelect?: string;
+    cursor?: string;
+    whiteSpace?: string;
+    width?: string;
+    boxShadow?: string;
   };
   addEventListener?(type: string, listener: (evt: unknown) => void, options?: { passive?: boolean }): void;
   removeEventListener?(type: string, listener: (evt: unknown) => void): void;
   getBoundingClientRect?(): DomRectLike;
+}
+
+export function markWebHitbox(node: unknown, role: "hitbox" | "inline"): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return;
+  const el = node as DomElementLike;
+  el.setAttribute?.("data-pdf-role", role);
+  if (role === "hitbox" && el.style) {
+    el.style.cursor = "grab";
+    el.style.userSelect = "none";
+  }
+}
+
+export function setWebTitle(node: unknown, title: string): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return;
+  const el = node as DomElementLike;
+  el.setAttribute?.("title", title);
+}
+
+export function setWebCursor(node: unknown, cursor: string): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return;
+  const el = node as DomElementLike;
+  if (el.style) el.style.cursor = cursor;
+}
+
+export function styleWebTooltip(node: unknown): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return;
+  const el = node as DomElementLike;
+  if (el.style) {
+    el.style.whiteSpace = "nowrap";
+    el.style.width = "max-content";
+    el.style.boxShadow = "0 4px 12px rgba(0, 0, 0, 0.28)";
+  }
+}
+
+export function attachWebHover(node: unknown, onChange: (hovered: boolean) => void): () => void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return () => {};
+  const el = node as DomElementLike;
+  if (typeof el.addEventListener !== "function" || typeof el.removeEventListener !== "function") {
+    return () => {};
+  }
+  const onEnter = () => onChange(true);
+  const onLeave = () => onChange(false);
+  el.addEventListener("mouseenter", onEnter);
+  el.addEventListener("mouseleave", onLeave);
+  return () => {
+    el.removeEventListener?.("mouseenter", onEnter);
+    el.removeEventListener?.("mouseleave", onLeave);
+  };
 }
 
 interface WindowLike {
@@ -142,6 +196,7 @@ export function setWebScrollLocked(hostNode: unknown, locked: boolean): void {
 
 export interface WebMarqueeHandlers {
   getCanvasNode: () => unknown;
+  isBlocked?: () => boolean;
   onStart: (x: number, y: number, shiftKey: boolean) => void;
   onMove: (x: number, y: number) => void;
   onEnd: (x: number, y: number, shiftKey: boolean) => void;
@@ -152,8 +207,11 @@ function isInsideInteractiveHitbox(target: DomElementLike | null | undefined, st
   while (cur && cur !== stopAt) {
     const tag = cur.tagName?.toUpperCase() ?? "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return true;
+    const role = cur.getAttribute?.("data-pdf-role") ?? "";
     const testId = cur.getAttribute?.("data-testid") ?? "";
-    if (testId === "pdf-hitbox" || testId === "pdf-inline-input") return true;
+    if (role === "hitbox" || role === "inline" || testId === "pdf-hitbox" || testId === "pdf-inline-input") {
+      return true;
+    }
     cur = cur.parentElement;
   }
   return false;
@@ -185,6 +243,7 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
   const onPointerDown = (raw: unknown) => {
     const evt = raw as PointerEventLike;
     if (evt.button !== undefined && evt.button !== 0) return;
+    if (handlers.isBlocked?.()) return;
     if (isInsideInteractiveHitbox(evt.target, vp)) return;
     const pt = toCanvasXY(evt.clientX, evt.clientY);
     if (!pt) return;
@@ -195,6 +254,10 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
 
   const onPointerMove = (raw: unknown) => {
     if (!active) return;
+    if (handlers.isBlocked?.()) {
+      active = false;
+      return;
+    }
     const evt = raw as PointerEventLike;
     const pt = toCanvasXY(evt.clientX, evt.clientY);
     if (!pt) return;
