@@ -1,9 +1,9 @@
-import { useMemo, useRef, useState } from "react";
-import { Image, PanResponder, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Image, PanResponder, Platform, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { BBox, EditOperation, RegionCandidate, TextElement } from "../shared/contracts";
-import { localPointInNode } from "./web-gestures";
+import { attachWebMarquee, localPointInNode } from "./web-gestures";
 
 export interface SelectionItem {
   kind: "text" | "region" | "added";
@@ -27,6 +27,7 @@ export interface FigureCanvasProps {
   operations: readonly EditOperation[];
   selections: readonly SelectionItem[];
   inlineEditTarget: { kind: "text" | "added"; id: string } | null;
+  viewportNode?: unknown;
   previewPending: boolean;
   onDragActiveChange?: (active: boolean) => void;
   onSelectItem: (item: SelectionItem, additive: boolean) => void;
@@ -236,6 +237,7 @@ function DraggableHitbox({
 
   return (
     <View
+      testID="pdf-hitbox"
       {...pan.panHandlers}
       style={{
         position: "absolute",
@@ -286,6 +288,7 @@ export function FigureCanvas({
   operations,
   selections,
   inlineEditTarget,
+  viewportNode,
   previewPending,
   onDragActiveChange,
   onSelectItem,
@@ -505,6 +508,92 @@ export function FigureCanvas({
     return l < marqueeBoxPx.x1 && l + w > marqueeBoxPx.x0 && t < marqueeBoxPx.y1 && t + h > marqueeBoxPx.y0;
   };
 
+  // Native DOM pointer marquee + double-click-to-add on Web/Electron (rock-solid even when dragging from outside the PDF border!)
+  const marqueeStartRef = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const host = viewportNode ?? canvasNodeRef.current;
+    if (!host) return;
+    return attachWebMarquee(host, {
+      getCanvasNode: () => canvasNodeRef.current,
+      onStart: (x, y) => {
+        const { displayWidth: dw, displayHeight: dh, onDragActiveChange: setDragging } = latestRef.current;
+        const cx = clamp(x, 0, dw);
+        const cy = clamp(y, 0, dh);
+        marqueeStartRef.current = { x: cx, y: cy };
+        setDragging?.(true);
+        setMarquee({ startX: cx, startY: cy, curX: cx, curY: cy });
+      },
+      onMove: (x, y) => {
+        const start = marqueeStartRef.current;
+        if (!start) return;
+        const { displayWidth: dw, displayHeight: dh } = latestRef.current;
+        setMarquee({
+          startX: start.x,
+          startY: start.y,
+          curX: clamp(x, 0, dw),
+          curY: clamp(y, 0, dh),
+        });
+      },
+      onEnd: (x, y, shiftKey) => {
+        const start = marqueeStartRef.current;
+        marqueeStartRef.current = null;
+        latestRef.current.onDragActiveChange?.(false);
+        setMarquee(null);
+        if (!start) return;
+        const {
+          scaleX: sx,
+          scaleY: sy,
+          widthPt: wp,
+          heightPt: hp,
+          displayWidth: dw,
+          displayHeight: dh,
+          allRegions: regs,
+          opById: opsMap,
+          onMarqueeSelect: marqueeSel,
+          onSelectItem: selItem,
+          onClearSelection: clearSel,
+          onAddTextAt: addAt,
+        } = latestRef.current;
+        const endX = clamp(x, 0, dw);
+        const endY = clamp(y, 0, dh);
+        const x0 = Math.min(start.x, endX) / sx;
+        const y0 = Math.min(start.y, endY) / sy;
+        const x1 = Math.max(start.x, endX) / sx;
+        const y1 = Math.max(start.y, endY) / sy;
+        if (x1 - x0 >= 6 && y1 - y0 >= 6) {
+          lastBgTapRef.current = { at: 0, x: 0, y: 0 };
+          marqueeSel([
+            Math.round(x0 * 10) / 10,
+            Math.round(y0 * 10) / 10,
+            Math.round(x1 * 10) / 10,
+            Math.round(y1 * 10) / 10,
+          ]);
+        } else if (x >= 0 && x <= dw && y >= 0 && y <= dh) {
+          const xPt = clamp(x / sx, 2, wp - 2);
+          const yPt = clamp(y / sy, 6, hp - 2);
+          const curveHit = hitTestCurve(xPt, yPt, regs, opsMap);
+          if (curveHit) {
+            lastBgTapRef.current = { at: 0, x: 0, y: 0 };
+            selItem({ kind: "region", id: curveHit.id }, shiftKey);
+          } else {
+            const now = Date.now();
+            const last = lastBgTapRef.current;
+            if (!shiftKey && now - last.at < 380 && Math.hypot(x - last.x, y - last.y) < 14) {
+              lastBgTapRef.current = { at: 0, x: 0, y: 0 };
+              addAt(Math.round(xPt * 10) / 10, Math.round(yPt * 10) / 10);
+            } else {
+              lastBgTapRef.current = { at: now, x, y };
+              clearSel();
+            }
+          }
+        } else {
+          clearSel();
+        }
+      },
+    });
+  }, [viewportNode]);
+
   return (
     <View
       ref={canvasNodeRef}
@@ -518,7 +607,7 @@ export function FigureCanvas({
         overflow: "hidden",
         position: "relative",
       }}
-      {...canvasPan.panHandlers}
+      {...(Platform.OS === "web" ? {} : canvasPan.panHandlers)}
     >
       {/* Crisp vector-rendered PDF/SVG image */}
       <View pointerEvents="none" style={{ width: displayWidth, height: displayHeight }}>
@@ -667,6 +756,7 @@ export function FigureCanvas({
             return (
               <View
                 key={`inline_${t.id}`}
+                testID="pdf-inline-input"
                 style={{
                   position: "absolute",
                   left: boxLeft,
@@ -762,6 +852,7 @@ export function FigureCanvas({
           return (
             <View
               key={`inline_${op.id}`}
+              testID="pdf-inline-input"
               style={{
                 position: "absolute",
                 left: boxLeft,

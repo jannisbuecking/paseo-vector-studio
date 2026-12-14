@@ -13,9 +13,7 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function createFiguresWorkspacePanel(
-  openFullScreen: (workspaceId: string, path: string) => void,
-) {
+export function createFiguresWorkspacePanel() {
   return function FiguresWorkspacePanel({ workspaceId, theme, layout, tab }: PluginWorkspacePanelProps) {
     const listFigures = useRpc(listFiguresRpc);
     const [query, setQuery] = useState("");
@@ -36,7 +34,6 @@ export function createFiguresWorkspacePanel(
           layout={layout}
           tab={tab}
           onBack={() => setSelectedPath(null)}
-          onOpenFullScreen={() => openFullScreen(workspaceId, selectedPath)}
         />
       );
     }

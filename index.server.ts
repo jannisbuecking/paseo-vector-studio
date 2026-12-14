@@ -114,7 +114,7 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(saveFigureRpc, async ({ workspaceId, path, pageIndex, mode, operations }, { paseo }) => {
+  server.handle(saveFigureRpc, async ({ workspaceId, path, pageIndex, mode, customOutputPath, operations }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
     const { absPath, relPath } = await resolveWorkspaceFile(root, path);
     const backup = backupPathFor(absPath);
@@ -122,7 +122,20 @@ export default function contribute(server: PluginServerContext) {
     const hasFreshBackup = existsSync(backup) && allSidecar.isFresh;
     const sourceFile = hasFreshBackup ? backup : absPath;
     const isSvg = absPath.toLowerCase().endsWith(".svg");
-    const targetAbs = mode === "copy" || isSvg ? editedCopyPathFor(absPath) : absPath;
+
+    let targetAbs: string;
+    let isOverwrite = false;
+    if (customOutputPath && customOutputPath.trim()) {
+      let cleaned = customOutputPath.trim();
+      if (!cleaned.toLowerCase().endsWith(".pdf")) cleaned += ".pdf";
+      const resolved = await resolveWorkspaceFile(root, cleaned);
+      await mkdir(dirname(resolved.absPath), { recursive: true });
+      targetAbs = resolved.absPath;
+      isOverwrite = targetAbs === absPath && !isSvg;
+    } else {
+      targetAbs = mode === "copy" || isSvg ? editedCopyPathFor(absPath) : absPath;
+      isOverwrite = mode === "overwrite" && !isSvg;
+    }
 
     // Merge all pages' saved edits with the current page's edits so multi-page PDFs never lose edits on other pages!
     const mergedPages: Record<string, typeof operations> = allSidecar.isFresh ? { ...allSidecar.pages } : {};
@@ -135,7 +148,7 @@ export default function contribute(server: PluginServerContext) {
     const saved = await worker.call<WorkerSaveResult>("save", {
       filePath: sourceFile,
       outputPath: targetAbs,
-      backupPath: mode === "overwrite" && !isSvg ? backup : null,
+      backupPath: isOverwrite ? backup : null,
       pageIndex,
       operations,
       pagesOperations: mergedPages,

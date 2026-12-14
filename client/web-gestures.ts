@@ -20,6 +20,18 @@ interface GestureEventLike {
   preventDefault(): void;
 }
 
+interface PointerEventLike {
+  button?: number;
+  pointerId?: number;
+  clientX: number;
+  clientY: number;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  target?: DomElementLike | null;
+  preventDefault(): void;
+}
+
 interface KeyboardEventLike {
   key: string;
   shiftKey?: boolean;
@@ -34,11 +46,15 @@ interface KeyboardEventLike {
 }
 
 interface DomElementLike {
+  tagName?: string;
+  parentElement?: DomElementLike | null;
+  getAttribute?(name: string): string | null;
   style?: {
     overflow?: string;
     overflowX?: string;
     overflowY?: string;
     overscrollBehavior?: string;
+    userSelect?: string;
   };
   addEventListener?(type: string, listener: (evt: unknown) => void, options?: { passive?: boolean }): void;
   removeEventListener?(type: string, listener: (evt: unknown) => void): void;
@@ -69,7 +85,6 @@ export function attachTrackpadGestures(
     return () => {};
   }
 
-  // Enable native 2D scrolling on this single viewport so macOS trackpad diagonal two-finger swipe works smoothly
   if (el.style) {
     el.style.overflow = "auto";
     el.style.overscrollBehavior = "contain";
@@ -77,7 +92,6 @@ export function attachTrackpadGestures(
 
   const onWheel = (raw: unknown) => {
     const evt = raw as WheelEventLike;
-    // Pinch-to-zoom (ctrlKey on macOS trackpad) or Cmd/Ctrl + scroll zooms the figure without zooming Paseo
     if (evt.ctrlKey || evt.metaKey) {
       evt.preventDefault();
       const clampedDelta = Math.max(-80, Math.min(80, evt.deltaY));
@@ -86,7 +100,6 @@ export function attachTrackpadGestures(
         onZoomFactor(factor);
       }
     }
-    // Non-pinch wheel events (two-finger swipe X & Y) pass straight through to native 2D overflow:auto scrolling!
   };
 
   let lastGestureScale = 1;
@@ -127,17 +140,113 @@ export function setWebScrollLocked(hostNode: unknown, locked: boolean): void {
   }
 }
 
+export interface WebMarqueeHandlers {
+  getCanvasNode: () => unknown;
+  onStart: (x: number, y: number, shiftKey: boolean) => void;
+  onMove: (x: number, y: number) => void;
+  onEnd: (x: number, y: number, shiftKey: boolean) => void;
+}
+
+function isInsideInteractiveHitbox(target: DomElementLike | null | undefined, stopAt: DomElementLike): boolean {
+  let cur: DomElementLike | null | undefined = target;
+  while (cur && cur !== stopAt) {
+    const tag = cur.tagName?.toUpperCase() ?? "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return true;
+    const testId = cur.getAttribute?.("data-testid") ?? "";
+    if (testId === "pdf-hitbox" || testId === "pdf-inline-input") return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+/**
+ * Attach rock-solid native DOM mouse/pointer marquee selection on Web/Electron.
+ * Works whether you start dragging inside empty PDF space OR from the margin outside the PDF!
+ */
+export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHandlers): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined" || !viewportNode || typeof viewportNode !== "object") {
+    return () => {};
+  }
+  const vp = viewportNode as DomElementLike;
+  if (typeof vp.addEventListener !== "function" || typeof vp.removeEventListener !== "function") {
+    return () => {};
+  }
+
+  let active = false;
+  let shiftHeld = false;
+
+  const toCanvasXY = (clientX: number, clientY: number): { x: number; y: number } | null => {
+    const cNode = handlers.getCanvasNode() as DomElementLike | null;
+    if (!cNode || typeof cNode.getBoundingClientRect !== "function") return null;
+    const r = cNode.getBoundingClientRect();
+    return { x: clientX - r.left, y: clientY - r.top };
+  };
+
+  const onPointerDown = (raw: unknown) => {
+    const evt = raw as PointerEventLike;
+    if (evt.button !== undefined && evt.button !== 0) return;
+    if (isInsideInteractiveHitbox(evt.target, vp)) return;
+    const pt = toCanvasXY(evt.clientX, evt.clientY);
+    if (!pt) return;
+    active = true;
+    shiftHeld = Boolean(evt.shiftKey || evt.metaKey || evt.ctrlKey);
+    handlers.onStart(pt.x, pt.y, shiftHeld);
+  };
+
+  const onPointerMove = (raw: unknown) => {
+    if (!active) return;
+    const evt = raw as PointerEventLike;
+    const pt = toCanvasXY(evt.clientX, evt.clientY);
+    if (!pt) return;
+    evt.preventDefault();
+    handlers.onMove(pt.x, pt.y);
+  };
+
+  const onPointerUp = (raw: unknown) => {
+    if (!active) return;
+    active = false;
+    const evt = raw as PointerEventLike;
+    const pt = toCanvasXY(evt.clientX, evt.clientY);
+    if (!pt) return;
+    handlers.onEnd(pt.x, pt.y, shiftHeld);
+  };
+
+  vp.addEventListener("pointerdown", onPointerDown);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerUp);
+
+  return () => {
+    vp.removeEventListener?.("pointerdown", onPointerDown);
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerUp);
+  };
+}
+
 export interface KeyboardShortcutHandlers {
   hasSelection: () => boolean;
   isInlineEditing: () => boolean;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onSave: () => void;
+  onSaveAs: () => void;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onZoomReset: () => void;
   onNudge: (dxPt: number, dyPt: number) => void;
   onDelete: () => void;
   onEscape: () => void;
 }
 
 /**
- * Listen for arrow-key nudging (2 pt, or 10 pt with Shift), Delete/Backspace, and Escape
- * when figure elements are selected and focus is NOT inside any text input.
+ * Listen for macOS & cross-platform keyboard shortcuts:
+ * - Cmd/Ctrl+Z (Undo), Shift+Cmd/Ctrl+Z or Cmd/Ctrl+Y (Redo)
+ * - Cmd/Ctrl+S (Save), Shift+Cmd/Ctrl+S (Save As)
+ * - Cmd/Ctrl+= / - / 0 (Zoom in / out / reset)
+ * - Arrow keys (2 pt nudge, Shift+Arrow = 10 pt), Delete/Backspace, Escape
  */
 export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () => void {
   if (Platform.OS !== "web" || typeof window === "undefined") {
@@ -151,6 +260,49 @@ export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () 
       return;
     }
     if (handlers.isInlineEditing()) return;
+
+    const mod = Boolean(evt.metaKey || evt.ctrlKey);
+    const lowKey = evt.key.toLowerCase();
+
+    // Global editor shortcuts (work even when no element is selected)
+    if (mod && !evt.altKey) {
+      if (lowKey === "z" && !evt.shiftKey) {
+        if (handlers.canUndo()) {
+          evt.preventDefault();
+          handlers.onUndo();
+        }
+        return;
+      }
+      if ((lowKey === "z" && evt.shiftKey) || lowKey === "y") {
+        if (handlers.canRedo()) {
+          evt.preventDefault();
+          handlers.onRedo();
+        }
+        return;
+      }
+      if (lowKey === "s") {
+        evt.preventDefault();
+        if (evt.shiftKey) handlers.onSaveAs();
+        else handlers.onSave();
+        return;
+      }
+      if (evt.key === "=" || evt.key === "+") {
+        evt.preventDefault();
+        handlers.onZoomIn();
+        return;
+      }
+      if (evt.key === "-") {
+        evt.preventDefault();
+        handlers.onZoomOut();
+        return;
+      }
+      if (evt.key === "0") {
+        evt.preventDefault();
+        handlers.onZoomReset();
+        return;
+      }
+    }
+
     if (!handlers.hasSelection()) return;
 
     if (evt.key === "Escape") {
@@ -159,7 +311,7 @@ export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () 
       return;
     }
 
-    if (evt.metaKey || evt.ctrlKey || evt.altKey) return;
+    if (mod || evt.altKey) return;
 
     const step = evt.shiftKey ? 10 : 2;
     if (evt.key === "ArrowLeft") {
@@ -185,8 +337,7 @@ export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () 
 }
 
 /**
- * Compute coordinates relative to a View node using getBoundingClientRect() on web,
- * avoiding child-relative locationX jumps when starting a marquee drag.
+ * Compute coordinates relative to a View node using getBoundingClientRect() on web.
  */
 export function localPointInNode(
   hostNode: unknown,

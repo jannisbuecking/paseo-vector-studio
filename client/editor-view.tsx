@@ -253,7 +253,6 @@ export interface FigureEditorViewProps {
   revision?: number;
   tab?: PluginTab;
   onBack?: () => void;
-  onOpenFullScreen?: () => void;
 }
 
 function errorMessage(err: unknown): string {
@@ -367,7 +366,6 @@ export function FigureEditorView({
   revision,
   tab,
   onBack,
-  onOpenFullScreen,
 }: FigureEditorViewProps) {
   const toast = useToast();
   const paseo = usePaseo();
@@ -465,9 +463,11 @@ export function FigureEditorView({
   const [previewPending, setPreviewPending] = useState(false);
   const previewSeqRef = useRef(0);
 
-  // Saving / reverting
+  // Saving / Save As / reverting
   const [saving, setSaving] = useState(false);
   const [reverting, setReverting] = useState(false);
+  const [saveAsOpen, setSaveAsOpen] = useState(false);
+  const [saveAsPath, setSaveAsPath] = useState("");
 
   // Sync to Code modal state
   const [syncOpen, setSyncOpen] = useState(false);
@@ -863,8 +863,8 @@ export function FigureEditorView({
     [fig, toast],
   );
 
-  // Instant vector PDF Save
-  const handleSave = async () => {
+  // Instant vector PDF Save (overwrite or custom Save As path)
+  const handleSave = async (customPath?: string) => {
     if (!fig || saving) return;
     setSaving(true);
     try {
@@ -872,10 +872,12 @@ export function FigureEditorView({
         workspaceId,
         path,
         pageIndex: fig.pageIndex,
-        mode: saveMode,
+        mode: customPath ? "copy" : saveMode,
+        ...(customPath ? { customOutputPath: customPath } : {}),
         operations,
       });
       setDirty(false);
+      setSaveAsOpen(false);
       toast.show(
         res.createdBackup
           ? `Saved ${res.savedPath} (original backed up to ${res.backupPath})`
@@ -889,6 +891,13 @@ export function FigureEditorView({
       setSaving(false);
     }
   };
+
+  const openSaveAsModal = useCallback(() => {
+    const dot = path.lastIndexOf(".");
+    const suggested = dot > 0 ? `${path.slice(0, dot)}_edited.pdf` : `${path}_edited.pdf`;
+    setSaveAsPath(suggested);
+    setSaveAsOpen(true);
+  }, [path]);
 
   // Revert to original backup
   const handleRevert = async () => {
@@ -1286,16 +1295,29 @@ export function FigureEditorView({
     setLastMarqueeBbox(null);
   }, [selections, commitOps, groupCtx]);
 
-  // Mac keyboard arrow-key nudging (2 pt, or 10 pt with Shift), Delete/Backspace, and Escape
+  // Mac keyboard shortcuts: Cmd+Z (Undo), Shift+Cmd+Z / Cmd+Y (Redo), Cmd+S (Save), Shift+Cmd+S (Save As),
+  // Cmd+=/- /0 (Zoom), Arrow keys (2 pt, Shift+Arrow = 10 pt), Delete/Backspace, Escape
   const kbRef = useRef({
     selections,
     inlineEditTarget,
+    canUndo: undoStack.length > 0,
+    canRedo: redoStack.length > 0,
+    handleUndo,
+    handleRedo,
+    handleSave,
+    openSaveAsModal,
     handleGroupNudge,
     handleGroupDelete,
   });
   kbRef.current = {
     selections,
     inlineEditTarget,
+    canUndo: undoStack.length > 0,
+    canRedo: redoStack.length > 0,
+    handleUndo,
+    handleRedo,
+    handleSave,
+    openSaveAsModal,
     handleGroupNudge,
     handleGroupDelete,
   };
@@ -1304,6 +1326,15 @@ export function FigureEditorView({
     return attachKeyboardShortcuts({
       hasSelection: () => kbRef.current.selections.length > 0,
       isInlineEditing: () => kbRef.current.inlineEditTarget !== null,
+      canUndo: () => kbRef.current.canUndo,
+      canRedo: () => kbRef.current.canRedo,
+      onUndo: () => kbRef.current.handleUndo(),
+      onRedo: () => kbRef.current.handleRedo(),
+      onSave: () => void kbRef.current.handleSave(),
+      onSaveAs: () => kbRef.current.openSaveAsModal(),
+      onZoomIn: () => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100)),
+      onZoomOut: () => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100)),
+      onZoomReset: () => setZoom(1.0),
       onNudge: (dx, dy) => kbRef.current.handleGroupNudge(dx, dy),
       onDelete: () => kbRef.current.handleGroupDelete(),
       onEscape: () => {
@@ -1496,28 +1527,52 @@ export function FigureEditorView({
           </View>
         </View>
 
-        {/* Right: Undo/Redo, Instant Save PDF, Sync to Code */}
+        {/* Right: Undo/Redo icons, Reload icon, Save & Save As icons, Sync to Code, Help, Paseo Sidebar Toggle */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <Pressable style={[pill(false), { opacity: undoStack.length ? 1 : 0.4 }]} disabled={!undoStack.length} onPress={handleUndo}>
-            <Text style={pillText(false)}>Undo</Text>
-          </Pressable>
-          <Pressable style={[pill(false), { opacity: redoStack.length ? 1 : 0.4 }]} disabled={!redoStack.length} onPress={handleRedo}>
-            <Text style={pillText(false)}>Redo</Text>
-          </Pressable>
-          {onOpenFullScreen && (
-            <Pressable style={pill(false)} onPress={onOpenFullScreen}>
-              <Text style={pillText(false)}>Full View</Text>
-            </Pressable>
-          )}
-          <Pressable style={pill(false)} onPress={() => void inspectQuery.refetch()}>
-            <Text style={pillText(false)}>Reload</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Undo (Cmd+Z)"
+            style={[pill(false), { paddingHorizontal: 7, opacity: undoStack.length ? 1 : 0.35 }]}
+            disabled={!undoStack.length}
+            onPress={handleUndo}
+          >
+            <Icon name="Undo2" size={15} color={theme.colors.foreground} />
           </Pressable>
           <Pressable
-            style={[pill(false, "success"), { opacity: saving ? 0.5 : 1 }]}
+            accessibilityRole="button"
+            accessibilityLabel="Redo (Shift+Cmd+Z)"
+            style={[pill(false), { paddingHorizontal: 7, opacity: redoStack.length ? 1 : 0.35 }]}
+            disabled={!redoStack.length}
+            onPress={handleRedo}
+          >
+            <Icon name="Redo2" size={15} color={theme.colors.foreground} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Reload PDF from disk"
+            style={[pill(false), { paddingHorizontal: 7 }]}
+            onPress={() => void inspectQuery.refetch()}
+          >
+            <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Save PDF (Cmd+S)"
+            style={[pill(false, dirty ? "success" : undefined), { paddingHorizontal: 7, opacity: saving ? 0.5 : 1 }]}
             disabled={saving}
             onPress={() => void handleSave()}
           >
-            <Text style={pillText(false, "success")}>{saving ? "Saving…" : "Save PDF"}</Text>
+            <Icon name="Save" size={15} color={dirty ? "#059669" : theme.colors.foreground} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Save As (Shift+Cmd+S)"
+            style={[pill(false), { paddingHorizontal: 7, flexDirection: "row", alignItems: "center", gap: 4, opacity: saving ? 0.5 : 1 }]}
+            disabled={saving}
+            onPress={openSaveAsModal}
+          >
+            <Icon name="FileOutput" size={14} color={theme.colors.foreground} />
+            <Text style={pillText(false)}>Save As</Text>
           </Pressable>
           <Pressable
             style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
@@ -1529,21 +1584,21 @@ export function FigureEditorView({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="PDF Editor help and shortcuts"
-            style={pill(helpOpen)}
+            style={[pill(helpOpen), { paddingHorizontal: 8 }]}
             onPress={() => setHelpOpen(true)}
           >
             <Text style={pillText(helpOpen)}>?</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            accessibilityLabel={sidebarOpen ? "Hide Inspector sidebar" : "Show Inspector sidebar"}
             style={[pill(false), { paddingHorizontal: 7, justifyContent: "center", alignItems: "center" }]}
             onPress={() => setSidebarOpen((v) => !v)}
           >
             <Icon
-              name={sidebarOpen ? "PanelRightClose" : "PanelRightOpen"}
+              name="PanelRight"
               size={15}
-              color={theme.colors.foreground}
+              color={sidebarOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
             />
           </Pressable>
         </View>
@@ -1576,6 +1631,7 @@ export function FigureEditorView({
                 operations={operations}
                 selections={selections}
                 inlineEditTarget={inlineEditTarget}
+                viewportNode={canvasViewportNode}
                 previewPending={previewPending}
                 onDragActiveChange={setCanvasDragging}
                 onSelectItem={handleSelectItem}
@@ -2261,10 +2317,10 @@ export function FigureEditorView({
                   <View style={{ gap: 10 }}>
                     <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Quick Guide</Text>
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-                      • Click any text, heading, legend, bar, shape, or bracket to select it (use All / Text / Shapes filter if elements overlap).{"\n"}
-                      • Drag empty space on the figure to box-select any custom group.{"\n"}
-                      • Use "Outlines On/Off" to show or hide dashed clickable element borders.{"\n"}
-                      • Click "Sync to Code" to attach your edits to your current chat message or send directly.
+                      • Double-click text to edit inline, or double-click empty space to add a new label.{"\n"}
+                      • Drag a rectangle (or Shift+Click) to multi-select elements, move together, or align.{"\n"}
+                      • Use arrow keys (← ↑ ↓ →) to nudge, ⌘Z / ⇧⌘Z to undo/redo, and ⌘S to save.{"\n"}
+                      • Pinch to zoom at high DPI and two-finger swipe to scroll.
                     </Text>
 
                     <View
@@ -2677,16 +2733,66 @@ export function FigureEditorView({
 
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Keyboard & Trackpad</Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>⌘Z / ⇧⌘Z (or ⌘Y)</Text>: Undo / Redo. <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>⌘S / ⇧⌘S</Text>: Save / Save As.{"\n"}
               • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Arrow keys (← ↑ ↓ →)</Text>: nudge selected element(s) by 2 pt (<Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Shift + Arrow</Text> = 10 pt).{"\n"}
               • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Delete / Backspace</Text>: delete selected element(s). <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Esc</Text>: clear selection.{"\n"}
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Touchpad pinch</Text> (or Cmd/Ctrl + scroll): zoom in/out. <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Two-finger swipe</Text>: scroll horizontally & vertically.
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Touchpad pinch</Text> (or ⌘+ / ⌘− / ⌘0): zoom in/out at high DPI. <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Two-finger swipe</Text>: scroll horizontally & vertically.
             </Text>
 
-            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Saving & Syncing</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Toolbar & Syncing</Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save PDF</Text>: instant vector PDF export (automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save / Save As</Text>: instant vector PDF export (overwrite automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
+              • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Reload (↻)</Text>: manually re-read the PDF from disk if an external script updated it.{"\n"}
               • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Code</Text>: attach your exact edits + target preview PNG to your current chat draft without sending, or send directly to an agent.
             </Text>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Save As Modal */}
+      <Modal
+        title="Save PDF As"
+        icon={<Icon name="FileOutput" size={16} color={theme.colors.accent} />}
+        open={saveAsOpen}
+        onOpenChange={setSaveAsOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              Enter a destination path inside this workspace (a `.pdf` extension is added automatically if omitted):
+            </Text>
+            <TextInput
+              autoFocus
+              value={saveAsPath}
+              onChangeText={setSaveAsPath}
+              onSubmitEditing={() => {
+                if (saveAsPath.trim()) void handleSave(saveAsPath.trim());
+              }}
+              placeholder="figures/Figure_1_edited.pdf"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={{
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                borderRadius: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                fontSize: 13,
+              }}
+            />
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Pressable style={pill(false)} onPress={() => setSaveAsOpen(false)}>
+                <Text style={pillText(false)}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={[pill(true), { opacity: !saveAsPath.trim() || saving ? 0.45 : 1 }]}
+                disabled={!saveAsPath.trim() || saving}
+                onPress={() => void handleSave(saveAsPath.trim())}
+              >
+                <Text style={pillText(true)}>{saving ? "Saving…" : "Save Copy"}</Text>
+              </Pressable>
+            </View>
           </View>
         </Modal.Content>
       </Modal>

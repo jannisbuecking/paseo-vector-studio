@@ -211,6 +211,7 @@ export const saveFigureRpc = defineRpc({
     path: z.string(),
     pageIndex: z.number().int().min(0).default(0),
     mode: z.enum(["overwrite", "copy"]).default("overwrite"),
+    customOutputPath: z.string().optional(),
     operations: z.array(editOperationSchema),
   }),
   output: z.object({

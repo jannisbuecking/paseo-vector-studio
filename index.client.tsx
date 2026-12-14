@@ -140,7 +140,7 @@ export default function contribute(client: PluginClientContext) {
       title: "PDF Editor",
       icon: "PenTool",
       locations: ["workspace", "explorer"],
-      Component: createFiguresWorkspacePanel(openFullScreen),
+      Component: createFiguresWorkspacePanel(),
     }),
     client.addAttachmentSource({
       id: FIGURE_ATTACHMENT_SOURCE_ID,
