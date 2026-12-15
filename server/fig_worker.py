@@ -153,7 +153,7 @@ def sample_bg_color(page: pymupdf.Page, rect: pymupdf.Rect, pix: pymupdf.Pixmap 
                     samples.append((px[0], px[1], px[2]))
             if samples:
                 samples.sort(key=lambda c: c[0] + c[1] + c[2])
-                chosen = samples[int(len(samples) * 0.75)]
+                chosen = samples[len(samples) // 2]
                 return f"#{chosen[0]:02x}{chosen[1]:02x}{chosen[2]:02x}"
     except Exception:
         pass
@@ -407,8 +407,15 @@ def extract_graphic_elements(
         label = ""
         target_rect = rect
 
-        # A. Framed Legend / Callout Box
-        if stroke_hex and (fill_hex is not None or len(items_list) <= 12) and w >= 24 and h >= 14 and area <= page_area * 0.25 and 2 <= len(contained) <= 22:
+        # A. Framed Legend / Callout Box (white or transparent fill; colored cards with text fall through to B as recolorable shapes!)
+        if (
+            stroke_hex
+            and (fill_hex is None or _is_nearly_white(fill_hex))
+            and w >= 24
+            and h >= 14
+            and area <= page_area * 0.25
+            and 2 <= len(contained) <= 22
+        ):
             el_type = "legend"
             preview = " / ".join(contained[:3])
             if len(contained) > 3:
@@ -599,6 +606,14 @@ def _choose_font_pair(bold: bool, italic: bool) -> tuple[pymupdf.Font, pymupdf.F
     return primary, fallback, mono
 
 
+@lru_cache(maxsize=1)
+def _get_cjk_font() -> pymupdf.Font | None:
+    try:
+        return pymupdf.Font("cjk")
+    except Exception:
+        return None
+
+
 def _split_font_runs(
     text: str,
     embedded_candidates: list[pymupdf.Font],
@@ -607,6 +622,8 @@ def _split_font_runs(
     mono: pymupdf.Font,
 ) -> list[tuple[pymupdf.Font, str]]:
     runs: list[tuple[pymupdf.Font, str]] = []
+    cjk_font: pymupdf.Font | None = None
+    cjk_checked = False
     for ch in text:
         code = ord(ch)
         chosen: pymupdf.Font | None = None
@@ -622,7 +639,13 @@ def _split_font_runs(
             elif mono.has_glyph(code):
                 chosen = mono
             else:
-                chosen = embedded_candidates[0] if embedded_candidates else primary
+                if not cjk_checked:
+                    cjk_font = _get_cjk_font()
+                    cjk_checked = True
+                if cjk_font is not None and cjk_font.has_glyph(code):
+                    chosen = cjk_font
+                else:
+                    chosen = embedded_candidates[0] if embedded_candidates else primary
         if runs and runs[-1][0] is chosen:
             runs[-1] = (chosen, runs[-1][1] + ch)
         else:
@@ -1025,6 +1048,18 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
     tmp_out = f"{output_path}.figedit.{os.getpid()}.tmp"
     try:
         dst_doc.insert_pdf(src_doc)
+        # Preserve document bookmarks (TOC) and metadata across saves!
+        try:
+            toc = src_doc.get_toc(simple=False)
+            if toc:
+                dst_doc.set_toc(toc)
+        except Exception:
+            pass
+        try:
+            if src_doc.metadata:
+                dst_doc.set_metadata(src_doc.metadata)
+        except Exception:
+            pass
         total_pages = len(dst_doc)
         if isinstance(pages_ops, dict) and pages_ops:
             for k, ops in pages_ops.items():
