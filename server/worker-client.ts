@@ -12,7 +12,7 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-const WORKER_SCRIPT_PATH = join(tmpdir(), `paseo-pdf-editor-worker-${process.pid}.py`);
+const WORKER_SCRIPT_PATH = join(tmpdir(), `paseo-vector-studio-worker-${process.pid}.py`);
 const IS_WIN = process.platform === "win32";
 
 interface LaunchSpec {
@@ -105,7 +105,7 @@ function resolveLaunchSpec(): LaunchSpec {
   if (sysPy) return sysPy;
 
   throw new Error(
-    "PDF Editor requires either 'uv' (https://docs.astral.sh/uv/) or Python 3 with 'pymupdf' installed (pip install pymupdf pymupdf-fonts).",
+    "Vector Studio requires either 'uv' (https://docs.astral.sh/uv/) or Python 3 with 'pymupdf' installed (pip install pymupdf pymupdf-fonts).",
   );
 }
 
@@ -121,7 +121,7 @@ export class FigureWorkerClient {
     await this.ensureStarted();
     const proc = this.proc;
     if (!proc || proc.killed) {
-      throw new Error("PDF Editor worker process is not running.");
+      throw new Error("Vector Studio worker process is not running.");
     }
 
     const id = `req_${++this.seq}`;
@@ -130,7 +130,7 @@ export class FigureWorkerClient {
         this.pending.delete(id);
         // Self-heal: terminate a wedged worker so subsequent requests spin up a clean process
         this.resetWorker(`Timed out on '${cmd}' (${timeoutMs}ms)`);
-        reject(new Error(`PDF Editor worker timed out on '${cmd}' (${timeoutMs}ms)`));
+        reject(new Error(`Vector Studio worker timed out on '${cmd}' (${timeoutMs}ms)`));
       }, timeoutMs);
 
       this.pending.set(id, {
@@ -206,7 +206,7 @@ export class FigureWorkerClient {
           if (msg.ok) {
             entry.resolve(msg.result);
           } else {
-            entry.reject(new Error(msg.error || "Unknown PDF Editor worker error"));
+            entry.reject(new Error(msg.error || "Unknown Vector Studio worker error"));
           }
         } catch {
           // Ignore non-JSON stdout lines (e.g. uv status chatter)
@@ -218,7 +218,7 @@ export class FigureWorkerClient {
       });
 
       child.on("exit", (code, signal) => {
-        const reason = `PDF Editor worker exited (code=${code}, signal=${signal}). ${this.stderrTail.trim()}`.trim();
+        const reason = `Vector Studio worker exited (code=${code}, signal=${signal}). ${this.stderrTail.trim()}`.trim();
         for (const [id, entry] of this.pending.entries()) {
           clearTimeout(entry.timer);
           entry.reject(new Error(reason));
@@ -246,7 +246,7 @@ export class FigureWorkerClient {
   }
 
   dispose(): void {
-    this.resetWorker("PDF Editor worker disposed");
+    this.resetWorker("Vector Studio worker disposed");
     try {
       if (existsSync(WORKER_SCRIPT_PATH)) unlinkSync(WORKER_SCRIPT_PATH);
     } catch {

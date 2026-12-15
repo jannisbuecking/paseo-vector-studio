@@ -1,4 +1,4 @@
-# PDF Editor for Paseo
+# Vector Studio for Paseo
 
 Interactive vector PDF & SVG editor right inside [Paseo](https://paseo.sh)—built for tweaking scientific figures, LaTeX/Typst papers, slide decks, HTML/React reports, and standalone PDFs visually, dropping comment pins for your AI agent, and syncing exact changes back to source files or saving directly.
 
@@ -19,14 +19,14 @@ Interactive vector PDF & SVG editor right inside [Paseo](https://paseo.sh)—bui
 Requires Paseo `>=0.18.0` with plugins enabled, Node.js (`npm`), and either [`uv`](https://docs.astral.sh/uv/) (recommended, auto-bootstraps `pymupdf` & `pymupdf-fonts`) or Python 3 with `pymupdf` installed on the daemon host (macOS, Linux, or Windows).
 
 ```sh
-paseo plugin add https://github.com/jannisbuecking/paseo-pdf-editor.git
+paseo plugin add https://github.com/jannisbuecking/paseo-vector-studio.git
 ```
 
-## Opening a PDF
+## Opening a PDF or SVG
 
-- Click **`PDF Editor`** in the top-right workspace header.
-- Open any `.pdf` or `.svg` from the Files tree via **Open with → PDF Editor**.
-- Run `/pdfedit [path]` in chat or **Open PDF Editor** from the Command Center.
+- Click **`Vector Studio`** in the top-right workspace header.
+- Open any `.pdf` or `.svg` from the Files tree via **Open with → Vector Studio**.
+- Run `/vector [path]` in chat or **Open Vector Studio** from the Command Center.
 
 ## Development
 

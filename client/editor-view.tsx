@@ -1316,9 +1316,9 @@ export function FigureEditorView({
           item: {
             id: itemId,
             identifier: `${fileName} (${totalEditCount} items)`,
-            title: `PDF Edits: ${fileName}`,
+            title: `Visual Edits: ${fileName}`,
             subtitle: `${totalEditCount} edit${totalEditCount === 1 ? "" : "s"}${pageSuffix}${pngSuffix}`,
-            url: `https://paseo.local/pdf-editor/${encodeURIComponent(path)}`,
+            url: `https://paseo.local/vector-studio/${encodeURIComponent(path)}`,
             text: fullPrompt,
             resourceType: "figure_edits",
           },
@@ -3603,7 +3603,7 @@ export function FigureEditorView({
 
       {/* Help & Shortcuts Modal */}
       <Modal
-        title="PDF Editor — Controls & Shortcuts"
+        title="Vector Studio — Controls & Shortcuts"
         icon={<Icon name="HelpCircle" size={16} color={theme.colors.accent} />}
         open={helpOpen}
         onOpenChange={setHelpOpen}

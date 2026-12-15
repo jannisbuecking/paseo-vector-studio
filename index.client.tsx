@@ -4,8 +4,8 @@ import { listFiguresRpc, searchFigureAttachmentsRpc } from "./shared/contracts";
 import { FIGURE_ATTACHMENT_SOURCE_ID, FigureEditorView } from "./client/editor-view";
 import { createFiguresWorkspacePanel } from "./client/figures-panel";
 
-const SCREEN_ID = "pdf-editor-screen";
-const PANEL_ID = "pdf-editor-panel";
+const SCREEN_ID = "vector-studio-screen";
+const PANEL_ID = "vector-studio-panel";
 
 function addFigureHeaderButtons(
   client: PluginClientContext,
@@ -18,12 +18,12 @@ function addFigureHeaderButtons(
   const ensureButton = (workspaceId: string) => {
     if (stopped || buttons.has(workspaceId)) return;
     const reg = client.addHeaderButton({
-      id: "pdf-editor",
+      id: "vector-studio",
       workspaceId,
       button: {
-        title: "Open PDF Editor",
+        title: "Open Vector Studio",
         icon: "PenTool",
-        label: "PDF Editor",
+        label: "Vector Studio",
         behavior: { kind: "action", onPress: () => openEditorPanel(workspaceId) },
       },
     });
@@ -122,47 +122,47 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({
       id: SCREEN_ID,
       title: (params) => {
-        const p = params.path || "PDF Editor";
+        const p = params.path || "Vector Studio";
         const parts = p.split("/");
-        return `PDF Editor: ${parts[parts.length - 1] || p}`;
+        return `Vector Studio: ${parts[parts.length - 1] || p}`;
       },
       Component: FigureEditorScreen,
     }),
     client.addFilePanel({
-      id: "pdf-editor",
-      title: "PDF Editor",
+      id: "vector-studio",
+      title: "Vector Studio",
       icon: "PenTool",
       files: { extensions: ["pdf", "svg"] },
       Component: FigureFilePanel,
     }),
     client.addWorkspacePanel({
       id: PANEL_ID,
-      title: "PDF Editor",
+      title: "Vector Studio",
       icon: "PenTool",
       locations: ["workspace", "explorer"],
       Component: createFiguresWorkspacePanel(),
     }),
     client.addAttachmentSource({
       id: FIGURE_ATTACHMENT_SOURCE_ID,
-      title: "PDF Edits",
+      title: "Vector Studio Edits",
       icon: "PenTool",
-      pickerTitle: "Attach PDF Edits",
-      searchPlaceholder: "Search PDF edits…",
+      pickerTitle: "Attach Visual Edits",
+      searchPlaceholder: "Search visual edits…",
       search: searchFigureAttachmentsRpc,
     }),
     addFigureHeaderButtons(client, openEditorPanel),
     client.addSlashCommand({
-      name: "pdfedit",
-      description: "Open a PDF or SVG file in PDF Editor (or the most recent PDF)",
+      name: "vector",
+      description: "Open a PDF or SVG file in Vector Studio (or the most recent file)",
       argumentHint: "[path]",
       context: "workspace",
       onSubmit: ({ workspace, args }) => openLatestOrPath(workspace.id, args),
     }),
     client.addCommandCenterItem({
-      id: "open-pdf-editor",
-      title: "Open PDF Editor",
+      id: "open-vector-studio",
+      title: "Open Vector Studio",
       icon: "PenTool",
-      keywords: ["pdf", "svg", "figure", "edit", "legend", "label", "fignimble", "nature", "plot"],
+      keywords: ["vector", "studio", "pdf", "svg", "figure", "edit", "legend", "label", "fignimble", "slides", "diagram"],
       context: "workspace",
       onSelect: ({ workspace }) => openEditorPanel(workspace.id),
     }),

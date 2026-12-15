@@ -53,7 +53,7 @@ export function createFiguresWorkspacePanel() {
         >
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
             <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
-              PDF Editor
+              Vector Studio
             </Text>
             <Pressable
               onPress={() => void figuresQuery.refetch()}

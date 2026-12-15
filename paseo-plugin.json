@@ -1,7 +1,7 @@
 {
-  "id": "paseo-pdf-editor",
-  "name": "PDF Editor",
-  "description": "Click-and-edit PDF & SVG figures right inside Paseo — double-click text to edit inline, move/align/recolor elements, pinch-to-zoom at print DPI, save instant vector PDFs, and sync exact edits back to your agent.",
+  "id": "paseo-vector-studio",
+  "name": "Vector Studio",
+  "description": "Visual PDF & SVG editor right inside Paseo — edit text inline, drag with smart snap guides, insert arrows/boxes/images, drop agent comment pins & area boxes, manage pages, compare before/after, and sync multi-page edits straight to your agent.",
   "icon": "assets/icon.png",
   "media": [],
   "requirements": {

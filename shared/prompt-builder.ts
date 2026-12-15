@@ -269,15 +269,15 @@ export function buildAgentSyncPrompt(input: AgentSyncPromptInput): string {
 
   if (workflowKind === "script") {
     lines.push(
-      `Please update the source script that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo PDF Editor (and re-render the PDF):`,
+      `Please update the source script that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo Vector Studio (and re-render the PDF):`,
     );
   } else if (workflowKind === "document") {
     lines.push(
-      `Please update the source document/template that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo PDF Editor (and re-render the PDF):`,
+      `Please update the source document/template that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo Vector Studio (and re-render the PDF):`,
     );
   } else {
     lines.push(
-      `Please apply these ${changeNoun} made in Paseo PDF Editor for \`${figurePath}\` (update its generating source if one exists in the workspace, or update the PDF directly):`,
+      `Please apply these ${changeNoun} made in Paseo Vector Studio for \`${figurePath}\` (update its generating source if one exists in the workspace, or update the PDF directly):`,
     );
   }
   lines.push("");
