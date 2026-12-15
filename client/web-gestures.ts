@@ -81,6 +81,8 @@ interface DomElementLike {
 }
 
 interface WindowLike {
+  scrollX?: number;
+  scrollY?: number;
   addEventListener(type: string, listener: (evt: unknown) => void): void;
   removeEventListener(type: string, listener: (evt: unknown) => void): void;
   matchMedia?(query: string): { matches: boolean };
@@ -571,10 +573,17 @@ export function localPointInNode(
 ): { x: number; y: number } {
   if (Platform.OS === "web" && hostNode && typeof hostNode === "object") {
     const el = hostNode as DomElementLike;
-    const ne = nativeEvent as unknown as { clientX?: number; clientY?: number };
-    if (typeof el.getBoundingClientRect === "function" && typeof ne.clientX === "number" && typeof ne.clientY === "number") {
+    if (typeof el.getBoundingClientRect === "function") {
       const r = el.getBoundingClientRect();
-      return { x: ne.clientX - r.left, y: ne.clientY - r.top };
+      const ne = nativeEvent as unknown as { clientX?: number; clientY?: number; pageX?: number; pageY?: number };
+      if (typeof ne.clientX === "number" && typeof ne.clientY === "number") {
+        return { x: ne.clientX - r.left, y: ne.clientY - r.top };
+      }
+      if (typeof ne.pageX === "number" && typeof ne.pageY === "number") {
+        const sx = typeof window !== "undefined" ? (window.scrollX ?? 0) : 0;
+        const sy = typeof window !== "undefined" ? (window.scrollY ?? 0) : 0;
+        return { x: ne.pageX - sx - r.left, y: ne.pageY - sy - r.top };
+      }
     }
   }
   return { x: nativeEvent.locationX, y: nativeEvent.locationY };

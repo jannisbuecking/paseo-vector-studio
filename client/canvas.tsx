@@ -1285,6 +1285,70 @@ export function FigureCanvas({
     }
   }
 
+  // Live 60 FPS moving pixel cutouts for inserted vector shapes (Arrow, Box, Line)
+  for (const op of addedShapeOps) {
+    const item: SelectionItem = { kind: "shape", id: op.id };
+    const rOp = renderedOpById.get(op.id);
+    if (!rOp || rOp.kind !== "add_shape") continue;
+    const dragged = isItemDragged(item);
+    const dragDx = dragged && activeDrag ? activeDrag.dxPx : 0;
+    const dragDy = dragged && activeDrag ? activeDrag.dyPx : 0;
+    const pad = Math.max(8, op.strokeWidth * scaleX * 3);
+    const rLeft = Math.min(rOp.x0, rOp.x1) * scaleX - pad;
+    const rTop = Math.min(rOp.y0, rOp.y1) * scaleY - pad;
+    const rW = Math.max(12, Math.abs(rOp.x1 - rOp.x0) * scaleX + pad * 2);
+    const rH = Math.max(12, Math.abs(rOp.y1 - rOp.y0) * scaleY + pad * 2);
+    const pendingDx = (Math.min(op.x0, op.x1) - Math.min(rOp.x0, rOp.x1)) * scaleX;
+    const pendingDy = (Math.min(op.y0, op.y1) - Math.min(rOp.y0, rOp.y1)) * scaleY;
+    const totalDx = pendingDx + dragDx;
+    const totalDy = pendingDy + dragDy;
+    if (Math.abs(totalDx) <= 0.75 && Math.abs(totalDy) <= 0.75) continue;
+    optimisticMasks.push({ key: `smask_${op.id}`, left: rLeft, top: rTop, width: rW, height: rH, bg: "#ffffff" });
+    optimisticCutouts.push({
+      key: `scut_${op.id}`,
+      srcLeft: rLeft,
+      srcTop: rTop,
+      srcWidth: rW,
+      srcHeight: rH,
+      dstLeft: rLeft + totalDx,
+      dstTop: rTop + totalDy,
+      scale: 1,
+      zIndex: dragged ? 18 : 16,
+    });
+  }
+
+  // Live 60 FPS moving pixel cutouts for inserted workspace images
+  for (const op of addedImageOps) {
+    const item: SelectionItem = { kind: "image", id: op.id };
+    const rOp = renderedOpById.get(op.id);
+    if (!rOp || rOp.kind !== "add_image") continue;
+    const dragged = isItemDragged(item);
+    const dragDx = dragged && activeDrag ? activeDrag.dxPx : 0;
+    const dragDy = dragged && activeDrag ? activeDrag.dyPx : 0;
+    const rLeft = rOp.x * scaleX;
+    const rTop = rOp.y * scaleY;
+    const rW = Math.max(8, rOp.width * scaleX);
+    const rH = Math.max(8, rOp.height * scaleY);
+    const pendingDx = (op.x - rOp.x) * scaleX;
+    const pendingDy = (op.y - rOp.y) * scaleY;
+    const totalDx = pendingDx + dragDx;
+    const totalDy = pendingDy + dragDy;
+    const hasResize = Math.abs(op.width - rOp.width) > 0.5 || Math.abs(op.height - rOp.height) > 0.5;
+    if (Math.abs(totalDx) <= 0.75 && Math.abs(totalDy) <= 0.75 && !hasResize) continue;
+    optimisticMasks.push({ key: `imask_${op.id}`, left: rLeft - 1, top: rTop - 1, width: rW + 2, height: rH + 2, bg: "#ffffff" });
+    optimisticCutouts.push({
+      key: `icut_${op.id}`,
+      srcLeft: rLeft,
+      srcTop: rTop,
+      srcWidth: rW,
+      srcHeight: rH,
+      dstLeft: rLeft + totalDx,
+      dstTop: rTop + totalDy,
+      scale: op.width / Math.max(1, rOp.width),
+      zIndex: dragged ? 18 : 16,
+    });
+  }
+
   const minHitW = isTouch ? 28 : 16;
   const minHitH = isTouch ? 24 : 14;
 
@@ -1875,13 +1939,17 @@ export function FigureCanvas({
           const draggedExternally =
             activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
 
+          const cmtDragged = isItemDragged(item);
+          const cmtDxPx = cmtDragged && activeDrag ? activeDrag.dxPx : 0;
+          const cmtDyPx = cmtDragged && activeDrag ? activeDrag.dyPx : 0;
+
           const targetBox = op.bbox ? (
             <View
               pointerEvents="none"
               style={{
                 position: "absolute",
-                left: op.bbox[0] * scaleX,
-                top: op.bbox[1] * scaleY,
+                left: op.bbox[0] * scaleX + cmtDxPx,
+                top: op.bbox[1] * scaleY + cmtDyPx,
                 width: Math.max(4, (op.bbox[2] - op.bbox[0]) * scaleX),
                 height: Math.max(4, (op.bbox[3] - op.bbox[1]) * scaleY),
                 borderWidth: isSelected ? 2 : 1.5,

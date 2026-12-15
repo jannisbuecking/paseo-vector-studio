@@ -322,7 +322,17 @@ export function remapPageOperationsMap(
     } else if (action === "insert_blank") {
       out[String(idx > pageIndex ? idx + 1 : idx)] = ops;
     } else if (action === "duplicate") {
-      out[String(idx > pageIndex ? idx + 1 : idx)] = ops;
+      if (idx === pageIndex) {
+        out[String(pageIndex)] = ops;
+        // Also copy edits onto the duplicated page so backup+sidecar replay matches the duplicated PDF page!
+        out[String(pageIndex + 1)] = ops.map((op) =>
+          op.kind === "add_text" || op.kind === "comment" || op.kind === "add_shape" || op.kind === "add_image"
+            ? { ...op, id: `${op.id}_dup` }
+            : { ...op },
+        );
+      } else {
+        out[String(idx > pageIndex ? idx + 1 : idx)] = ops;
+      }
     } else if (action === "move_up" && pageIndex > 0) {
       if (idx === pageIndex) out[String(pageIndex - 1)] = ops;
       else if (idx === pageIndex - 1) out[String(pageIndex)] = ops;

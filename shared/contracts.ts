@@ -338,6 +338,7 @@ export const pageOpRpc = defineRpc({
     path: z.string(),
     pageIndex: z.number().int().min(0),
     action: pageOpActionSchema,
+    pagesOperations: z.record(z.string(), z.array(editOperationSchema)).optional(),
   }),
   output: z.object({
     pageCount: z.number(),

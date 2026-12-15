@@ -612,12 +612,24 @@ export function FigureEditorView({
     staleTime: 5_000,
   });
 
+  const allPagesBundlesRef = useRef<PageEditsBundle[]>([]);
+
   const handlePageOp = useCallback(
     async (targetPageIdx: number, action: PageOpAction) => {
       if (pageOpBusy) return;
       setPageOpBusy(true);
       try {
-        const res = await runPageOp({ workspaceId, path, pageIndex: targetPageIdx, action });
+        const livePagesPayload: Record<string, EditOperation[]> = {};
+        for (const b of allPagesBundlesRef.current) {
+          if (b.operations.length > 0) livePagesPayload[String(b.pageIndex)] = [...b.operations];
+        }
+        const res = await runPageOp({
+          workspaceId,
+          path,
+          pageIndex: targetPageIdx,
+          action,
+          ...(Object.keys(livePagesPayload).length > 0 ? { pagesOperations: livePagesPayload } : {}),
+        });
         loadedKeyRef.current = "";
         loadedFileKeyRef.current = "";
         setPageIndex(res.newPageIndex);
@@ -720,6 +732,12 @@ export function FigureEditorView({
     () => allPagesBundles.reduce((sum, p) => sum + p.operations.length, 0),
     [allPagesBundles],
   );
+  allPagesBundlesRef.current = allPagesBundles;
+
+  // Exclude comment pins from live canvas preview triggers (comments render directly on canvas!)
+  const visualOperations = useMemo(() => operations.filter((op) => op.kind !== "comment"), [operations]);
+  const visualOpsKey = useMemo(() => JSON.stringify(visualOperations), [visualOperations]);
+  const hasVisualEdits = visualOperations.length > 0;
 
   useEffect(() => {
     tab?.setModified(dirty);
@@ -732,16 +750,16 @@ export function FigureEditorView({
   // Fast debounced live vector preview via PyMuPDF (cached doc+fonts; 45ms edit debounce + 0ms optimistic canvas layer!)
   useEffect(() => {
     if (!fig) return;
-    if (operations.length === 0 && renderDpi <= 220) {
+    if (visualOperations.length === 0 && renderDpi <= 220) {
       previewSeqRef.current++;
       setPreviewState(null);
       setPreviewPending(false);
       return;
     }
     const seq = ++previewSeqRef.current;
-    const opsSnapshot = operations;
+    const opsSnapshot = visualOperations;
     setPreviewPending(true);
-    const delay = operations.length === 0 ? 140 : 45;
+    const delay = visualOperations.length === 0 ? 140 : 45;
     const timer = setTimeout(() => {
       void previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: renderDpi, operations: opsSnapshot })
         .then((res) => {
@@ -756,7 +774,8 @@ export function FigureEditorView({
         });
     }, delay);
     return () => clearTimeout(timer);
-  }, [operations, renderDpi, fig, workspaceId, path, previewRpc, toast]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visualOpsKey, renderDpi, fig, workspaceId, path, previewRpc, toast]);
 
   const commitOps = useCallback((updater: (prev: EditOperation[]) => EditOperation[]) => {
     setHistory((h) => {
@@ -1749,9 +1768,11 @@ export function FigureEditorView({
 
   // Mac keyboard shortcuts: Cmd+Z (Undo), Shift+Cmd+Z / Cmd+Y (Redo), Cmd+S (Save), Shift+Cmd+S (Save As),
   // Cmd+=/- /0 (Zoom), Arrow keys (2 pt, Shift+Arrow = 10 pt), Delete/Backspace, Escape
+  const anyModalOpen = syncOpen || saveAsOpen || insertModalOpen || helpOpen;
   const kbRef = useRef({
     selections,
     inlineEditTarget,
+    anyModalOpen,
     commentMode,
     drawTool,
     compareMode,
@@ -1768,6 +1789,7 @@ export function FigureEditorView({
   kbRef.current = {
     selections,
     inlineEditTarget,
+    anyModalOpen,
     commentMode,
     drawTool,
     compareMode,
@@ -1785,7 +1807,7 @@ export function FigureEditorView({
   useEffect(() => {
     return attachKeyboardShortcuts({
       hasSelection: () => kbRef.current.selections.length > 0,
-      isInlineEditing: () => kbRef.current.inlineEditTarget !== null,
+      isInlineEditing: () => kbRef.current.inlineEditTarget !== null || kbRef.current.anyModalOpen,
       isCommentMode: () => kbRef.current.commentMode || Boolean(kbRef.current.drawTool) || kbRef.current.compareMode,
       canUndo: () => kbRef.current.canUndo,
       canRedo: () => kbRef.current.canRedo,
@@ -2079,8 +2101,8 @@ export function FigureEditorView({
               </ToolbarIconBtn>
               <ToolbarIconBtn
                 tooltip={compareMode ? "Exit Before / After compare (Esc)" : "Compare Original vs. Edited"}
-                disabled={operations.length === 0}
-                style={[pill(compareMode), { paddingHorizontal: 7, opacity: operations.length > 0 ? 1 : 0.35 }]}
+                disabled={!hasVisualEdits}
+                style={[pill(compareMode), { paddingHorizontal: 7, opacity: hasVisualEdits ? 1 : 0.35 }]}
                 theme={theme}
                 onPress={() => {
                   setCommentMode(false);

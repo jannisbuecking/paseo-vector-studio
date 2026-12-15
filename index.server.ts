@@ -266,7 +266,7 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(pageOpRpc, async ({ workspaceId, path, pageIndex, action }, { paseo }) => {
+  server.handle(pageOpRpc, async ({ workspaceId, path, pageIndex, action, pagesOperations }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
     const { absPath, relPath } = await resolveWorkspaceFile(root, path);
     if (!existsSync(absPath)) {
@@ -278,6 +278,15 @@ export default function contribute(server: PluginServerContext) {
     const backup = backupPathFor(absPath);
     const allSidecar = await readAllSidecarPages(absPath);
     const hasFreshBackup = existsSync(backup) && allSidecar.isFresh;
+
+    // Merge any unsaved in-memory client edits with existing sidecar edits BEFORE remapping so page ops never lose edits!
+    const combinedPages: Record<string, EditOperation[]> = allSidecar.isFresh ? { ...allSidecar.pages } : {};
+    if (pagesOperations) {
+      for (const [k, list] of Object.entries(pagesOperations)) {
+        if (list.length > 0) combinedPages[k] = list;
+        else delete combinedPages[k];
+      }
+    }
 
     // Apply page operation to the live PDF (creating backup on first edit if needed)
     const res = await worker.call<WorkerPageOpResult>("page_op", {
@@ -299,9 +308,9 @@ export default function contribute(server: PluginServerContext) {
       });
     }
 
-    // Remap sidecar page indices so existing edits follow moved/inserted/deleted pages!
-    if (allSidecar.isFresh && Object.keys(allSidecar.pages).length > 0) {
-      const remapped = remapPageOperationsMap(allSidecar.pages, pageIndex, action);
+    // Remap sidecar page indices so existing + unsaved edits follow moved/inserted/duplicated/deleted pages!
+    if (Object.keys(combinedPages).length > 0) {
+      const remapped = remapPageOperationsMap(combinedPages, pageIndex, action);
       await writeSidecarOperations(absPath, relPath, res.newPageIndex, remapped[String(res.newPageIndex)] ?? [], remapped);
     }
 
