@@ -114,12 +114,23 @@ export const deleteRegionOpSchema = z.object({
   containedTexts: z.array(z.string()),
 });
 
+export const commentOpSchema = z.object({
+  kind: z.literal("comment"),
+  id: z.string(),
+  text: z.string(),
+  x: z.number(),
+  y: z.number(),
+  bbox: bboxSchema.optional(),
+  targetLabel: z.string().optional(),
+});
+
 export const editOperationSchema = z.discriminatedUnion("kind", [
   deleteTextOpSchema,
   editTextOpSchema,
   addTextOpSchema,
   moveRegionOpSchema,
   deleteRegionOpSchema,
+  commentOpSchema,
 ]);
 
 export type BBox = z.infer<typeof bboxSchema>;
@@ -181,6 +192,7 @@ export const inspectFigureRpc = defineRpc({
     texts: z.array(textElementSchema),
     regions: z.array(regionCandidateSchema),
     savedOperations: z.array(editOperationSchema),
+    allPagesOperations: z.record(z.string(), z.array(editOperationSchema)).optional(),
     hasBackup: z.boolean(),
     sidecarPath: z.string(),
     sourceMtimeMs: z.number(),
@@ -195,6 +207,7 @@ export const previewFigureRpc = defineRpc({
     pageIndex: z.number().int().min(0).default(0),
     dpi: z.number().int().min(72).max(600).default(220),
     operations: z.array(editOperationSchema),
+    showCommentPins: z.boolean().optional(),
   }),
   output: z.object({
     imageWidth: z.number(),
@@ -213,6 +226,7 @@ export const saveFigureRpc = defineRpc({
     mode: z.enum(["overwrite", "copy"]).default("overwrite"),
     customOutputPath: z.string().optional(),
     operations: z.array(editOperationSchema),
+    pagesOperations: z.record(z.string(), z.array(editOperationSchema)).optional(),
   }),
   output: z.object({
     savedPath: z.string(),

@@ -43,6 +43,10 @@ export function currentBBoxOf(item: SelectionItem, ctx: GroupContext): BBox | nu
     const left = op.align === "center" ? op.x - estW * 0.5 : op.align === "right" ? op.x - estW : op.x;
     return [left, op.y - op.fontSize, left + estW, op.y - op.fontSize + estH];
   }
+  if (item.kind === "comment") {
+    if (!op || op.kind !== "comment") return null;
+    return [op.x - 10, op.y - 10, op.x + 10, op.y + 10];
+  }
   return null;
 }
 
@@ -54,6 +58,10 @@ export function describeSelectionItem(item: SelectionItem, ctx: GroupContext): s
   if (item.kind === "region") {
     const r = ctx.regions.find((x) => x.id === item.id);
     return r ? r.label.slice(0, 32) : item.id;
+  }
+  if (item.kind === "comment") {
+    const op = ctx.operations.find((o) => o.kind === "comment" && o.id === item.id);
+    return op && op.kind === "comment" ? `Comment: "${op.text.slice(0, 24)}"` : "Agent comment";
   }
   const op = ctx.operations.find((o) => o.kind === "add_text" && o.id === item.id);
   return op && op.kind === "add_text" ? `"${op.text.slice(0, 28)}"` : "Added label";
@@ -154,6 +162,16 @@ export function applyItemDeltas(
     } else if (item.kind === "added") {
       next = next.map((op) =>
         op.kind === "add_text" && op.id === item.id
+          ? {
+              ...op,
+              x: Math.round((op.x + rdx) * 10) / 10,
+              y: Math.round((op.y + rdy) * 10) / 10,
+            }
+          : op,
+      );
+    } else if (item.kind === "comment") {
+      next = next.map((op) =>
+        op.kind === "comment" && op.id === item.id
           ? {
               ...op,
               x: Math.round((op.x + rdx) * 10) / 10,
@@ -283,7 +301,7 @@ export function applyGroupDelete(
         bgColor: reg.bgColor,
         containedTexts: reg.containedTexts,
       });
-    } else if (item.kind === "added") {
+    } else if (item.kind === "added" || item.kind === "comment") {
       next = next.filter((op) => op.id !== item.id);
     }
   }

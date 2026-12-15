@@ -57,7 +57,18 @@ export function summarizeOperation(op: EditOperation): string {
     }
     case "delete_region":
       return `Delete ${op.label}`;
+    case "comment": {
+      const target = op.targetLabel ? ` on ${op.targetLabel}` : "";
+      return `Comment${target}: "${op.text.replace(/\s+/g, " ").slice(0, 44)}"`;
+    }
   }
+}
+
+export interface PageEditsBundle {
+  pageIndex: number;
+  widthPt: number;
+  heightPt: number;
+  operations: readonly EditOperation[];
 }
 
 export interface AgentSyncPromptInput {
@@ -67,22 +78,197 @@ export interface AgentSyncPromptInput {
   widthPt: number;
   heightPt: number;
   operations: readonly EditOperation[];
+  pages?: readonly PageEditsBundle[];
   sources: readonly SourceMatch[];
   extraNote?: string;
   previewImagePath?: string;
 }
 
+type SourceWorkflowKind = "script" | "document" | "standalone";
+
+function classifySources(sources: readonly SourceMatch[]): SourceWorkflowKind {
+  if (sources.length === 0) return "standalone";
+  const topPath = sources[0].path.toLowerCase();
+  if (/\.(tex|typ|qmd|rmd|md|mdx|html|htm|css|scss|tsx|jsx|ts|js|svg)$/.test(topPath)) {
+    return "document";
+  }
+  return "script";
+}
+
+function appendOperationsSection(
+  lines: string[],
+  operations: readonly EditOperation[],
+  widthPt: number,
+  heightPt: number,
+  headingPrefix: string,
+): void {
+  const comments = operations.filter((op): op is Extract<EditOperation, { kind: "comment" }> => op.kind === "comment");
+  const visualEdits = operations.filter((op) => op.kind !== "comment");
+
+  if (comments.length > 0) {
+    lines.push(`${headingPrefix} Visual Instructions / Comments`);
+    lines.push("");
+    comments.forEach((c, idx) => {
+      const pinNum = idx + 1;
+      const targetStr = c.targetLabel ? ` (anchored to ${c.targetLabel})` : "";
+      const normX = ((c.x / Math.max(1, widthPt)) * 100).toFixed(1);
+      const normY = ((c.y / Math.max(1, heightPt)) * 100).toFixed(1);
+      lines.push(`${pinNum}. **[Pin #${pinNum}]**${targetStr}: ${c.text}`);
+      let loc = `   - Location: (${c.x.toFixed(1)}, ${c.y.toFixed(1)}) pt (normalized x=${normX}%, y=${normY}%)`;
+      if (c.bbox) {
+        const [x0, y0, x1, y1] = c.bbox;
+        loc += `, target bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt`;
+      }
+      lines.push(loc);
+    });
+    lines.push("");
+  }
+
+  if (visualEdits.length > 0) {
+    lines.push(`${headingPrefix} Visual Layout & Text Edits`);
+    lines.push("");
+    visualEdits.forEach((op, idx) => {
+      const n = idx + 1;
+      switch (op.kind) {
+        case "delete_text": {
+          const [x0, y0, x1, y1] = op.bbox;
+          lines.push(`${n}. **Delete text/heading:** \`${op.text}\``);
+          lines.push(
+            `   - Original position: bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt (normalized x=${((x0 / Math.max(1, widthPt)) * 100).toFixed(1)}%, y=${((y0 / Math.max(1, heightPt)) * 100).toFixed(1)}%)`,
+          );
+          break;
+        }
+        case "edit_text": {
+          const [x0, y0, x1, y1] = op.bbox;
+          const parts: string[] = [];
+          if (op.newText !== op.originalText) {
+            parts.push(`rename \`${op.originalText}\` → \`${op.newText}\``);
+          } else {
+            parts.push(`keep text \`${op.originalText}\``);
+          }
+          if (op.align && op.align !== "left") {
+            parts.push(
+              `align **${op.align}** inside its text box (center x=${((((x0 + x1) * 0.5 + op.dx) / Math.max(1, widthPt)) * 100).toFixed(1)}%)`,
+            );
+          }
+          if (Math.abs(op.dx) >= 0.5 || Math.abs(op.dy) >= 0.5) {
+            parts.push(
+              `move by dx=${fmtPt(op.dx)} (${fmtPct(op.dx, widthPt)} of page width), dy=${fmtPt(op.dy)} (${fmtPct(op.dy, heightPt)} of page height) [${describeDirection(op.dx, op.dy)}]`,
+            );
+          }
+          if (op.originalFontSize && Math.abs(op.fontSize - op.originalFontSize) >= 0.3) {
+            parts.push(`change font size ${op.originalFontSize.toFixed(1)} pt → ${op.fontSize.toFixed(1)} pt`);
+          }
+          lines.push(`${n}. **Edit text:** ${parts.join("; ")}`);
+          lines.push(
+            `   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt, style: ${op.bold ? "bold" : "regular"}${op.italic ? " italic" : ""}, color ${op.color}, align: ${op.align ?? "left"}`,
+          );
+          break;
+        }
+        case "add_text": {
+          lines.push(`${n}. **Add new text:** \`${op.text}\``);
+          lines.push(
+            `   - Position: (${op.x.toFixed(1)}, ${op.y.toFixed(1)}) pt (normalized x=${((op.x / Math.max(1, widthPt)) * 100).toFixed(1)}%, y=${((op.y / Math.max(1, heightPt)) * 100).toFixed(1)}%), font size ${op.fontSize.toFixed(1)} pt, ${op.bold ? "bold" : "regular"}, color ${op.color}, align: ${op.align ?? "left"}`,
+          );
+          break;
+        }
+        case "move_region": {
+          const [x0, y0, x1, y1] = op.bbox;
+          const kindLabel = op.elementType ? op.elementType : "region";
+          const items =
+            op.containedTexts.length > 0
+              ? ` containing text: ${op.containedTexts
+                  .slice(0, 8)
+                  .map((t) => `\`${t}\``)
+                  .join(", ")}`
+              : "";
+          const actions: string[] = [];
+          if (Math.abs(op.dx) >= 0.5 || Math.abs(op.dy) >= 0.5) {
+            actions.push(
+              `shift by dx=${fmtPt(op.dx)} (${fmtPct(op.dx, widthPt)} of width), dy=${fmtPt(op.dy)} (${fmtPct(op.dy, heightPt)} of height) [${describeDirection(op.dx, op.dy)}]`,
+            );
+          }
+          if (op.scale && Math.abs(op.scale - 1) >= 0.02) {
+            actions.push(`scale to ${Math.round(op.scale * 100)}%`);
+          }
+          if (op.recolorHex) {
+            const from = op.originalFillColor ? `${op.originalFillColor} → ` : "";
+            actions.push(`recolor fill ${from}\`${op.recolorHex}\``);
+          }
+          lines.push(`${n}. **Edit ${kindLabel}:** ${op.label}${items}`);
+          if (actions.length > 0) lines.push(`   - Changes: ${actions.join("; ")}`);
+          lines.push(
+            `   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt → target bbox=[${(x0 + op.dx).toFixed(1)}, ${(y0 + op.dy).toFixed(1)}, ${(x1 + op.dx).toFixed(1)}, ${(y1 + op.dy).toFixed(1)}] pt`,
+          );
+          break;
+        }
+        case "delete_region": {
+          const [x0, y0, x1, y1] = op.bbox;
+          const kindLabel = op.elementType ? op.elementType : "region";
+          const items =
+            op.containedTexts.length > 0
+              ? ` containing text: ${op.containedTexts
+                  .slice(0, 8)
+                  .map((t) => `\`${t}\``)
+                  .join(", ")}`
+              : "";
+          lines.push(`${n}. **Remove ${kindLabel}:** ${op.label}${items}`);
+          lines.push(`   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt`);
+          break;
+        }
+      }
+    });
+    lines.push("");
+  }
+}
+
 export function buildAgentSyncPrompt(input: AgentSyncPromptInput): string {
-  const { figurePath, pageIndex, pageCount, widthPt, heightPt, operations, sources, extraNote, previewImagePath } = input;
+  const { figurePath, pageIndex, pageCount, widthPt, heightPt, operations, pages, sources, extraNote, previewImagePath } = input;
+  const activePages: PageEditsBundle[] =
+    pages && pages.length > 0
+      ? pages.filter((p) => p.operations.length > 0).sort((a, b) => a.pageIndex - b.pageIndex)
+      : operations.length > 0
+        ? [{ pageIndex, widthPt, heightPt, operations }]
+        : [];
+
+  const workflowKind = classifySources(sources);
+  const hasAnyComments = activePages.some((p) => p.operations.some((op) => op.kind === "comment"));
+  const hasAnyEdits = activePages.some((p) => p.operations.some((op) => op.kind !== "comment"));
+  const changeNoun =
+    hasAnyComments && hasAnyEdits
+      ? "visual edits and comments"
+      : hasAnyComments
+        ? "visual comments/instructions"
+        : "visual edits";
+
   const lines: string[] = [];
 
-  lines.push(`Please update the plotting script that generates \`${figurePath}\` to implement these exact visual edits made in Paseo PDF Editor (and re-render the PDF):`);
+  if (workflowKind === "script") {
+    lines.push(
+      `Please update the source script that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo PDF Editor (and re-render the PDF):`,
+    );
+  } else if (workflowKind === "document") {
+    lines.push(
+      `Please update the source document/template that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo PDF Editor (and re-render the PDF):`,
+    );
+  } else {
+    lines.push(
+      `Please apply these ${changeNoun} made in Paseo PDF Editor for \`${figurePath}\` (update its generating source if one exists in the workspace, or update the PDF directly):`,
+    );
+  }
   lines.push("");
-  lines.push(`- **Figure:** \`${figurePath}\`${pageCount > 1 ? ` (page ${pageIndex + 1} of ${pageCount})` : ""}`);
+
+  const pageSummary =
+    activePages.length > 1
+      ? ` (pages ${activePages.map((p) => p.pageIndex + 1).join(", ")} of ${pageCount})`
+      : pageCount > 1
+        ? ` (page ${(activePages[0]?.pageIndex ?? pageIndex) + 1} of ${pageCount})`
+        : "";
+  lines.push(`- **Document:** \`${figurePath}\`${pageSummary}`);
   lines.push(`- **Page size:** ${widthPt.toFixed(1)} × ${heightPt.toFixed(1)} pt (PDF coordinates: origin top-left, +x right, +y down)`);
 
   if (sources.length > 0) {
-    lines.push("- **Likely source script(s):**");
+    lines.push("- **Likely source file(s):**");
     for (const s of sources.slice(0, 4)) {
       const sample = s.sampleLines.length > 0 ? ` (lines ${s.sampleLines.map((l) => l.line).join(", ")})` : "";
       lines.push(`  - \`${s.path}\`${sample} — ${s.reasons.join("; ")}`);
@@ -90,87 +276,38 @@ export function buildAgentSyncPrompt(input: AgentSyncPromptInput): string {
   }
 
   if (previewImagePath) {
-    lines.push(`- **Target visual preview PNG:** \`${previewImagePath}\` (inspect this image to see the exact desired appearance)`);
+    const pinHint = hasAnyComments ? " — numbered amber pins correspond to the Visual Instructions below" : "";
+    lines.push(`- **Target visual preview PNG:** \`${previewImagePath}\` (inspect this image to see the exact desired appearance${pinHint})`);
   }
 
   lines.push("");
-  lines.push("### Recorded Visual Edits");
-  lines.push("");
 
-  operations.forEach((op, idx) => {
-    const n = idx + 1;
-    switch (op.kind) {
-      case "delete_text": {
-        const [x0, y0, x1, y1] = op.bbox;
-        lines.push(`${n}. **Delete text/heading:** \`${op.text}\``);
-        lines.push(`   - Original position: bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt (normalized x=${((x0 / widthPt) * 100).toFixed(1)}%, y=${((y0 / heightPt) * 100).toFixed(1)}%)`);
-        break;
-      }
-      case "edit_text": {
-        const [x0, y0, x1, y1] = op.bbox;
-        const parts: string[] = [];
-        if (op.newText !== op.originalText) {
-          parts.push(`rename \`${op.originalText}\` → \`${op.newText}\``);
-        } else {
-          parts.push(`keep text \`${op.originalText}\``);
-        }
-        if (op.align && op.align !== "left") {
-          parts.push(`align **${op.align}** inside its text box (center x=${(((x0 + x1) * 0.5 + op.dx) / widthPt * 100).toFixed(1)}%)`);
-        }
-        if (Math.abs(op.dx) >= 0.5 || Math.abs(op.dy) >= 0.5) {
-          parts.push(`move by dx=${fmtPt(op.dx)} (${fmtPct(op.dx, widthPt)} of page width), dy=${fmtPt(op.dy)} (${fmtPct(op.dy, heightPt)} of page height) [${describeDirection(op.dx, op.dy)}]`);
-        }
-        if (op.originalFontSize && Math.abs(op.fontSize - op.originalFontSize) >= 0.3) {
-          parts.push(`change font size ${op.originalFontSize.toFixed(1)} pt → ${op.fontSize.toFixed(1)} pt`);
-        }
-        lines.push(`${n}. **Edit label:** ${parts.join("; ")}`);
-        lines.push(`   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt, style: ${op.bold ? "bold" : "regular"}${op.italic ? " italic" : ""}, color ${op.color}, align: ${op.align ?? "left"}`);
-        break;
-      }
-      case "add_text": {
-        lines.push(`${n}. **Add new text label:** \`${op.text}\``);
-        lines.push(`   - Position: (${op.x.toFixed(1)}, ${op.y.toFixed(1)}) pt (normalized x=${((op.x / widthPt) * 100).toFixed(1)}%, y=${((op.y / heightPt) * 100).toFixed(1)}%), font size ${op.fontSize.toFixed(1)} pt, ${op.bold ? "bold" : "regular"}, color ${op.color}, align: ${op.align ?? "left"}`);
-        break;
-      }
-      case "move_region": {
-        const [x0, y0, x1, y1] = op.bbox;
-        const kindLabel = op.elementType ? op.elementType : "region";
-        const items = op.containedTexts.length > 0 ? ` containing text: ${op.containedTexts.slice(0, 8).map((t) => `\`${t}\``).join(", ")}` : "";
-        const actions: string[] = [];
-        if (Math.abs(op.dx) >= 0.5 || Math.abs(op.dy) >= 0.5) {
-          actions.push(`shift by dx=${fmtPt(op.dx)} (${fmtPct(op.dx, widthPt)} of width), dy=${fmtPt(op.dy)} (${fmtPct(op.dy, heightPt)} of height) [${describeDirection(op.dx, op.dy)}]`);
-        }
-        if (op.scale && Math.abs(op.scale - 1) >= 0.02) {
-          actions.push(`scale to ${Math.round(op.scale * 100)}%`);
-        }
-        if (op.recolorHex) {
-          const from = op.originalFillColor ? `${op.originalFillColor} → ` : "";
-          actions.push(`recolor fill ${from}\`${op.recolorHex}\``);
-        }
-        lines.push(`${n}. **Edit ${kindLabel}:** ${op.label}${items}`);
-        if (actions.length > 0) lines.push(`   - Changes: ${actions.join("; ")}`);
-        lines.push(`   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt → target bbox=[${(x0 + op.dx).toFixed(1)}, ${(y0 + op.dy).toFixed(1)}, ${(x1 + op.dx).toFixed(1)}, ${(y1 + op.dy).toFixed(1)}] pt`);
-        break;
-      }
-      case "delete_region": {
-        const [x0, y0, x1, y1] = op.bbox;
-        const kindLabel = op.elementType ? op.elementType : "region";
-        const items = op.containedTexts.length > 0 ? ` containing text: ${op.containedTexts.slice(0, 8).map((t) => `\`${t}\``).join(", ")}` : "";
-        lines.push(`${n}. **Remove ${kindLabel}:** ${op.label}${items}`);
-        lines.push(`   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt`);
-        break;
-      }
+  if (activePages.length <= 1) {
+    const single = activePages[0];
+    if (single) {
+      appendOperationsSection(lines, single.operations, single.widthPt, single.heightPt, "###");
     }
-  });
+  } else {
+    for (const p of activePages) {
+      lines.push(`## Page ${p.pageIndex + 1} of ${pageCount}`);
+      lines.push("");
+      appendOperationsSection(lines, p.operations, p.widthPt, p.heightPt, "###");
+    }
+  }
 
   if (extraNote && extraNote.trim()) {
-    lines.push("");
     lines.push("### Additional Notes");
     lines.push(extraNote.trim());
+    lines.push("");
   }
 
-  lines.push("");
-  lines.push("Please update the figure-generating code cleanly (so future re-runs preserve these edits) and re-generate the PDF.");
+  if (workflowKind === "script") {
+    lines.push("Please update the generating code cleanly (so future re-runs preserve these changes) and re-generate the PDF.");
+  } else if (workflowKind === "document") {
+    lines.push("Please update the source document/template cleanly and rebuild the PDF.");
+  } else {
+    lines.push("Please apply these changes cleanly to the source or PDF.");
+  }
 
   return lines.join("\n");
 }

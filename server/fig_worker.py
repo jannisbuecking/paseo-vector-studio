@@ -917,17 +917,57 @@ def handle_inspect(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def draw_comment_pins(page: pymupdf.Page, operations: list[dict[str, Any]]) -> None:
+    """Draw numbered amber callout pins on preview PNGs sent to agents (NEVER drawn into saved PDFs!)."""
+    comments = [op for op in operations if op.get("kind") == "comment"]
+    if not comments:
+        return
+    pr = page.rect
+    amber_fill = (0.96, 0.62, 0.04)  # #f59e0b
+    amber_stroke = (0.71, 0.33, 0.04)  # #b45309
+    white = (1.0, 1.0, 1.0)
+    pin_r = max(6.5, min(10.0, min(pr.width, pr.height) * 0.022))
+
+    for idx, op in enumerate(comments, start=1):
+        b = op.get("bbox")
+        if b and len(b) == 4:
+            box = pymupdf.Rect(float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+            page.draw_rect(box, color=amber_fill, width=1.4, dashes="[3 2] 0", overlay=True)
+
+        cx = max(pr.x0 + pin_r + 1.0, min(float(op.get("x", 40.0)), pr.x1 - pin_r - 1.0))
+        cy = max(pr.y0 + pin_r + 1.0, min(float(op.get("y", 40.0)), pr.y1 - pin_r - 1.0))
+        center = pymupdf.Point(cx, cy)
+        page.draw_circle(center, pin_r, color=white, fill=amber_fill, width=1.2, overlay=True)
+        page.draw_circle(center, pin_r, color=amber_stroke, width=0.6, overlay=True)
+
+        label = str(idx)
+        fs = pin_r * 1.15
+        tw = pymupdf.get_text_length(label, fontname="hebo", fontsize=fs)
+        page.insert_text(
+            pymupdf.Point(cx - tw * 0.5, cy + fs * 0.35),
+            label,
+            fontname="hebo",
+            fontsize=fs,
+            color=white,
+            overlay=True,
+        )
+
+
 def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
     file_path = req["filePath"]
     page_index = int(req.get("pageIndex", 0))
     dpi = int(req.get("dpi", 150))
     operations = req.get("operations", [])
+    show_comment_pins = bool(req.get("showCommentPins", False))
 
     src_doc, doc_key = get_cached_pdf(file_path)
     page_index = max(0, min(page_index, len(src_doc) - 1))
 
-    # Fast path: zoom-only high-DPI re-render with no edits skips cloning PDF pages completely!
-    if not operations:
+    non_comment_ops = [op for op in operations if op.get("kind") != "comment"]
+    has_pins = show_comment_pins and any(op.get("kind") == "comment" for op in operations)
+
+    # Fast path: no visual PDF modifications and no pins to burn into PNG -> render source page directly!
+    if not non_comment_ops and not has_pins:
         b64, px_w, px_h, _, _ = render_page_png_base64(src_doc[page_index], dpi=dpi)
         return {
             "imageWidth": px_w,
@@ -940,15 +980,18 @@ def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
     dst_doc = pymupdf.open()
     try:
         dst_doc.insert_pdf(src_doc, from_page=page_index, to_page=page_index)
-        emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, page_index)
-        apply_operations_to_page(
-            src_doc,
-            dst_doc,
-            src_page_index=page_index,
-            operations=operations,
-            dst_page_index=0,
-            embedded_fonts=emb_fonts,
-        )
+        if non_comment_ops:
+            emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, page_index)
+            apply_operations_to_page(
+                src_doc,
+                dst_doc,
+                src_page_index=page_index,
+                operations=non_comment_ops,
+                dst_page_index=0,
+                embedded_fonts=emb_fonts,
+            )
+        if has_pins:
+            draw_comment_pins(dst_doc[0], operations)
         b64, px_w, px_h, _, _ = render_page_png_base64(dst_doc[0], dpi=dpi)
         return {
             "imageWidth": px_w,

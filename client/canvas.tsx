@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Image, PanResponder, Platform, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Image, PanResponder, Platform, Pressable, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { BBox, EditOperation, RegionCandidate, TextElement } from "../shared/contracts";
-import { attachWebHover, attachWebMarquee, localPointInNode, markWebHitbox } from "./web-gestures";
+import { attachWebHover, attachWebMarquee, localPointInNode, markWebHitbox, setWebCursor } from "./web-gestures";
 
 export interface SelectionItem {
-  kind: "text" | "region" | "added";
+  kind: "text" | "region" | "added" | "comment";
   id: string;
 }
 
@@ -23,24 +23,26 @@ export interface FigureCanvasProps {
   displayHeight: number;
   showOutlines: boolean;
   isTouch?: boolean;
+  commentMode?: boolean;
   texts: readonly TextElement[];
   regions: readonly RegionCandidate[];
   operations: readonly EditOperation[];
   renderedOperations: readonly EditOperation[];
   selections: readonly SelectionItem[];
-  inlineEditTarget: { kind: "text" | "added"; id: string } | null;
+  inlineEditTarget: { kind: "text" | "added" | "comment"; id: string } | null;
   viewportNode?: unknown;
   previewPending: boolean;
   onDragActiveChange?: (active: boolean) => void;
   onZoomFactor?: (factor: number) => void;
   onSelectItem: (item: SelectionItem, additive: boolean) => void;
-  onStartInlineEdit: (target: { kind: "text" | "added"; id: string }) => void;
-  onInlineTextChange: (target: { kind: "text" | "added"; id: string }, text: string) => void;
+  onStartInlineEdit: (target: { kind: "text" | "added" | "comment"; id: string }) => void;
+  onInlineTextChange: (target: { kind: "text" | "added" | "comment"; id: string }, text: string) => void;
   onFinishInlineEdit: () => void;
   onClearSelection: () => void;
   onMoveItemOrGroup: (item: SelectionItem, dxDeltaPt: number, dyDeltaPt: number) => void;
   onMarqueeSelect: (bbox: BBox) => void;
   onAddTextAt: (xPt: number, yPt: number) => void;
+  onAddCommentAt?: (xPt: number, yPt: number) => void;
 }
 
 interface MarqueeState {
@@ -170,6 +172,7 @@ interface DraggableHitboxProps {
   externalDragDy?: number;
   badgeText?: string;
   badgeColor?: string;
+  children?: ReactNode;
   onTap: (shiftKey: boolean) => void;
   onDoubleTap?: () => void;
   onDragStart: () => void;
@@ -196,6 +199,7 @@ function DraggableHitbox({
   externalDragDy = 0,
   badgeText,
   badgeColor,
+  children,
   onTap,
   onDoubleTap,
   onDragStart,
@@ -322,8 +326,11 @@ function DraggableHitbox({
         backgroundColor: isMoving ? "rgba(37, 99, 235, 0.14)" : showHover ? "rgba(37, 99, 235, 0.05)" : backgroundColor,
         borderRadius,
         zIndex: isMoving ? 80 : zIndex,
+        alignItems: children ? "center" : undefined,
+        justifyContent: children ? "center" : undefined,
       }}
     >
+      {children}
       {liveBadge && (
         <View
           pointerEvents="none"
@@ -411,6 +418,7 @@ export function FigureCanvas({
   displayHeight,
   showOutlines,
   isTouch = Platform.OS !== "web",
+  commentMode = false,
   texts,
   regions,
   operations,
@@ -429,6 +437,7 @@ export function FigureCanvas({
   onMoveItemOrGroup,
   onMarqueeSelect,
   onAddTextAt,
+  onAddCommentAt,
 }: FigureCanvasProps) {
   const scaleX = displayWidth / Math.max(1, widthPt);
   const scaleY = displayHeight / Math.max(1, heightPt);
@@ -457,6 +466,11 @@ export function FigureCanvas({
 
   const addedOps = useMemo(
     () => operations.filter((op): op is Extract<EditOperation, { kind: "add_text" }> => op.kind === "add_text"),
+    [operations],
+  );
+
+  const commentOps = useMemo(
+    () => operations.filter((op): op is Extract<EditOperation, { kind: "comment" }> => op.kind === "comment"),
     [operations],
   );
 
@@ -502,6 +516,7 @@ export function FigureCanvas({
     onClearSelection,
     onDragActiveChange,
     onZoomFactor,
+    commentMode,
   });
   latestRef.current = {
     scaleX,
@@ -518,6 +533,7 @@ export function FigureCanvas({
     onClearSelection,
     onDragActiveChange,
     onZoomFactor,
+    commentMode,
   };
 
   const handleEmptyCanvasTap = (xPx: number, yPx: number, shiftKey: boolean) => {
@@ -674,7 +690,7 @@ export function FigureCanvas({
     if (!host) return;
     return attachWebMarquee(host, {
       getCanvasNode: () => canvasNodeRef.current,
-      isBlocked: () => hitboxDraggingRef.current,
+      isBlocked: () => hitboxDraggingRef.current || latestRef.current.commentMode,
       onStart: (x, y) => {
         const { displayWidth: dw, displayHeight: dh, onDragActiveChange: setDragging } = latestRef.current;
         const cx = clamp(x, 0, dw);
@@ -1482,7 +1498,197 @@ export function FigureCanvas({
             />
           );
         })}
+
+        {/* Numbered Agent Comment Pins (never printed into saved PDF; visible on canvas & agent sync PNG!) */}
+        {commentOps.map((op, idx) => {
+          const item: SelectionItem = { kind: "comment", id: op.id };
+          const pinNum = idx + 1;
+          const isSelected = selectedKeys.has(selectionKey(item));
+          const isInlineEditing = inlineEditTarget?.kind === "comment" && inlineEditTarget.id === op.id;
+          const pinSize = isTouch ? 28 : 24;
+          const pinLeft = op.x * scaleX - pinSize * 0.5;
+          const pinTop = op.y * scaleY - pinSize * 0.5;
+          const marqueeHit = inMarqueePx(pinLeft, pinTop, pinSize, pinSize);
+          const draggedExternally =
+            activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
+
+          const targetBox = op.bbox ? (
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                left: op.bbox[0] * scaleX,
+                top: op.bbox[1] * scaleY,
+                width: Math.max(4, (op.bbox[2] - op.bbox[0]) * scaleX),
+                height: Math.max(4, (op.bbox[3] - op.bbox[1]) * scaleY),
+                borderWidth: isSelected ? 2 : 1.5,
+                borderStyle: "dashed",
+                borderColor: "#f59e0b",
+                backgroundColor: isSelected ? "rgba(245, 158, 11, 0.12)" : "rgba(245, 158, 11, 0.05)",
+                borderRadius: 3,
+                zIndex: 55,
+              }}
+            />
+          ) : null;
+
+          const bubbleWidth = Math.min(240, Math.max(150, displayWidth - 24));
+          const bubbleLeft = clamp(
+            pinLeft + pinSize + 6 + bubbleWidth > displayWidth ? pinLeft - bubbleWidth - 6 : pinLeft + pinSize + 6,
+            6,
+            Math.max(6, displayWidth - bubbleWidth - 6),
+          );
+          const bubbleTop = clamp(pinTop - 2, 6, Math.max(6, displayHeight - 68));
+
+          return (
+            <View key={op.id} pointerEvents="box-none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: isSelected || isInlineEditing ? 92 : 62 }}>
+              {targetBox}
+              <DraggableHitbox
+                left={pinLeft}
+                top={pinTop}
+                width={pinSize}
+                height={pinSize}
+                zIndex={isSelected ? 75 : 64}
+                borderWidth={isSelected || marqueeHit ? 2 : 1.5}
+                borderStyle="solid"
+                borderColor={isSelected || marqueeHit ? "#ffffff" : "#b45309"}
+                backgroundColor="#f59e0b"
+                borderRadius={pinSize * 0.5}
+                draggable
+                isTouch={isTouch}
+                scaleX={scaleX}
+                scaleY={scaleY}
+                externalDragDx={draggedExternally && activeDrag ? activeDrag.dxPx : 0}
+                externalDragDy={draggedExternally && activeDrag ? activeDrag.dyPx : 0}
+                badgeColor="#d97706"
+                onTap={(shift) => onSelectItem(item, shift)}
+                onDoubleTap={() => onStartInlineEdit({ kind: "comment", id: op.id })}
+                onDragStart={() => {
+                  hitboxDraggingRef.current = true;
+                  setMarquee(null);
+                  onDragActiveChange?.(true);
+                }}
+                onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
+                onDragEnd={(dxPt, dyPt) => {
+                  hitboxDraggingRef.current = false;
+                  setActiveDrag(null);
+                  onDragActiveChange?.(false);
+                  if (dxPt !== 0 || dyPt !== 0) {
+                    onMoveItemOrGroup(item, dxPt, dyPt);
+                  }
+                }}
+              >
+                <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "800" }}>{pinNum}</Text>
+              </DraggableHitbox>
+
+              {isInlineEditing ? (
+                <View
+                  ref={(node) => markWebHitbox(node, "inline")}
+                  testID="pdf-inline-input"
+                  style={{
+                    position: "absolute",
+                    left: bubbleLeft,
+                    top: bubbleTop,
+                    width: bubbleWidth,
+                    backgroundColor: "#fffbeb",
+                    borderWidth: 2,
+                    borderColor: "#f59e0b",
+                    borderRadius: 6,
+                    padding: 6,
+                    zIndex: 98,
+                    gap: 4,
+                  }}
+                >
+                  <Text style={{ color: "#92400e", fontSize: 10, fontWeight: "700" }}>
+                    Agent Comment #{pinNum}{op.targetLabel ? ` · ${op.targetLabel.slice(0, 22)}` : ""}
+                  </Text>
+                  <TextInput
+                    autoFocus
+                    multiline
+                    selectTextOnFocus
+                    placeholder="Tell the agent what to change here…"
+                    placeholderTextColor="#b45309"
+                    value={op.text}
+                    onChangeText={(val) => onInlineTextChange({ kind: "comment", id: op.id }, val)}
+                    onBlur={onFinishInlineEdit}
+                    onKeyPress={(e) => handleInlineKeyPress(e as never, onFinishInlineEdit)}
+                    style={{
+                      color: "#1f2937",
+                      fontSize: 12,
+                      lineHeight: 16,
+                      minHeight: 38,
+                      paddingHorizontal: 4,
+                      paddingVertical: 2,
+                    }}
+                  />
+                </View>
+              ) : isSelected ? (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: bubbleLeft,
+                    top: bubbleTop,
+                    maxWidth: bubbleWidth,
+                    backgroundColor: "#fffbeb",
+                    borderWidth: 1.5,
+                    borderColor: "#f59e0b",
+                    borderRadius: 6,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    zIndex: 90,
+                  }}
+                >
+                  <Text style={{ color: "#92400e", fontSize: 10, fontWeight: "700" }}>
+                    Pin #{pinNum} (double-click to edit)
+                  </Text>
+                  <Text style={{ color: "#1f2937", fontSize: 11, lineHeight: 15 }}>
+                    {op.text || "Empty comment"}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
       </View>
+
+      {/* Comment placement click-catcher when Comment Mode is active */}
+      {commentMode && onAddCommentAt && (
+        <Pressable
+          ref={(node) => setWebCursor(node, "crosshair")}
+          onPress={(e) => {
+            const pt = localPointInNode(canvasNodeRef.current, e.nativeEvent);
+            const xPt = clamp(Math.round((pt.x / scaleX) * 10) / 10, 4, widthPt - 4);
+            const yPt = clamp(Math.round((pt.y / scaleY) * 10) / 10, 4, heightPt - 4);
+            onAddCommentAt(xPt, yPt);
+          }}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(245, 158, 11, 0.05)",
+            zIndex: 86,
+          }}
+        >
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              top: 8,
+              alignSelf: "center",
+              backgroundColor: "#d97706",
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 999,
+            }}
+          >
+            <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "700" }}>
+              Click anywhere on the PDF to drop an Agent Comment pin (Esc to cancel)
+            </Text>
+          </View>
+        </Pressable>
+      )}
 
       {/* Live Figma-style marquee selection rectangle */}
       {marqueeActive && marqueeBoxPx && (

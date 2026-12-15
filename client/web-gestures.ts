@@ -445,6 +445,7 @@ export function attachWebMarquee(viewportNode: unknown, handlers: WebMarqueeHand
 export interface KeyboardShortcutHandlers {
   hasSelection: () => boolean;
   isInlineEditing: () => boolean;
+  isCommentMode?: () => boolean;
   canUndo: () => boolean;
   canRedo: () => boolean;
   onUndo: () => void;
@@ -454,6 +455,7 @@ export interface KeyboardShortcutHandlers {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomReset: () => void;
+  onToggleComment?: () => void;
   onNudge: (dxPt: number, dyPt: number) => void;
   onDelete: () => void;
   onEscape: () => void;
@@ -521,13 +523,19 @@ export function attachKeyboardShortcuts(handlers: KeyboardShortcutHandlers): () 
       }
     }
 
-    if (!handlers.hasSelection()) return;
+    if (!mod && !evt.altKey && !evt.shiftKey && lowKey === "c" && handlers.onToggleComment) {
+      evt.preventDefault();
+      handlers.onToggleComment();
+      return;
+    }
 
-    if (evt.key === "Escape") {
+    if (evt.key === "Escape" && (handlers.hasSelection() || handlers.isCommentMode?.())) {
       evt.preventDefault();
       handlers.onEscape();
       return;
     }
+
+    if (!handlers.hasSelection()) return;
 
     if (mod || evt.altKey) return;
 

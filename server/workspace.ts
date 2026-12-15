@@ -18,7 +18,33 @@ const SKIP_DIRS = new Set([
   ".fignimble",
 ]);
 
-const SOURCE_EXTS = new Set([".py", ".r", ".R", ".ipynb", ".tex", ".typ", ".jl", ".m"]);
+const SOURCE_EXTS = new Set([
+  // Data / plotting scripts
+  ".py",
+  ".r",
+  ".R",
+  ".ipynb",
+  ".jl",
+  ".m",
+  // Document / paper / slide deck sources
+  ".tex",
+  ".typ",
+  ".qmd",
+  ".rmd",
+  ".Rmd",
+  ".md",
+  ".mdx",
+  // Web / HTML / React-PDF / Playwright / WeasyPrint / vector sources
+  ".html",
+  ".htm",
+  ".css",
+  ".scss",
+  ".tsx",
+  ".jsx",
+  ".ts",
+  ".js",
+  ".svg",
+]);
 
 export async function listWorkspaceFigures(root: string, query?: string): Promise<{ figures: FigureEntry[]; total: number }> {
   const results: FigureEntry[] = [];
@@ -115,6 +141,7 @@ export async function writeSidecarOperations(
   relPath: string,
   pageIndex: number,
   operations: EditOperation[],
+  pagesOverride?: Record<string, EditOperation[]>,
 ): Promise<string> {
   const scPath = sidecarPathFor(absPath);
   const st = await stat(absPath).catch(() => null);
@@ -124,20 +151,26 @@ export async function writeSidecarOperations(
     savedMtimeMs: st?.mtimeMs,
     pages: {},
   };
-  if (existsSync(scPath)) {
-    try {
-      const existing = JSON.parse(await readFile(scPath, "utf8")) as { pages?: Record<string, EditOperation[]> };
-      if (existing.pages && typeof existing.pages === "object") {
-        doc.pages = existing.pages;
-      }
-    } catch {
-      // Overwrite malformed sidecar
+  if (pagesOverride) {
+    for (const [k, list] of Object.entries(pagesOverride)) {
+      if (Array.isArray(list) && list.length > 0) doc.pages[k] = list;
     }
-  }
-  if (operations.length > 0) {
-    doc.pages[String(pageIndex)] = operations;
   } else {
-    delete doc.pages[String(pageIndex)];
+    if (existsSync(scPath)) {
+      try {
+        const existing = JSON.parse(await readFile(scPath, "utf8")) as { pages?: Record<string, EditOperation[]> };
+        if (existing.pages && typeof existing.pages === "object") {
+          doc.pages = existing.pages;
+        }
+      } catch {
+        // Overwrite malformed sidecar
+      }
+    }
+    if (operations.length > 0) {
+      doc.pages[String(pageIndex)] = operations;
+    } else {
+      delete doc.pages[String(pageIndex)];
+    }
   }
   const hasAnyOps = Object.values(doc.pages).some((list) => Array.isArray(list) && list.length > 0);
   if (!hasAnyOps) {

@@ -18,7 +18,7 @@ import {
   type TextAlign,
   type TextElement,
 } from "../shared/contracts";
-import { buildAgentSyncPrompt, summarizeOperation } from "../shared/prompt-builder";
+import { buildAgentSyncPrompt, summarizeOperation, type PageEditsBundle } from "../shared/prompt-builder";
 import {
   agentStatusLabel,
   pickDefaultRecipient,
@@ -534,7 +534,10 @@ export function FigureEditorView({
   const [dirty, setDirty] = useState(false);
 
   const [selections, setSelections] = useState<SelectionItem[]>([]);
-  const [inlineEditTarget, setInlineEditTarget] = useState<{ kind: "text" | "added"; id: string } | null>(null);
+  const [inlineEditTarget, setInlineEditTarget] = useState<{ kind: "text" | "added" | "comment"; id: string } | null>(null);
+  const [commentMode, setCommentMode] = useState(false);
+  const [pageEditsMap, setPageEditsMap] = useState<Record<number, EditOperation[]>>({});
+  const [pageDimsMap, setPageDimsMap] = useState<Record<number, { widthPt: number; heightPt: number }>>({});
   const [lastMarqueeBbox, setLastMarqueeBbox] = useState<BBox | null>(null);
   const selection = selections.length === 1 ? selections[0] : null;
   const selectedKeySet = useMemo(() => new Set(selections.map(selectionKey)), [selections]);
@@ -580,25 +583,93 @@ export function FigureEditorView({
 
   const fig = inspectQuery.data;
 
-  // Reset operations whenever switching figure, page, OR when the underlying PDF is regenerated on disk!
+  // Reset operations when switching file or when PDF regenerates on disk; preserve unsaved edits across pages!
   const loadedKeyRef = useRef<string>("");
+  const loadedFileKeyRef = useRef<string>("");
+  const pageEditsMapRef = useRef<Record<number, EditOperation[]>>({});
+  pageEditsMapRef.current = pageEditsMap;
+
   useEffect(() => {
     if (!fig) return;
-    const key = `${workspaceId}:${path}:${fig.pageIndex}:${fig.sourceMtimeMs}`;
-    if (loadedKeyRef.current === key) return;
-    const wasSameFile = loadedKeyRef.current.startsWith(`${workspaceId}:${path}:${fig.pageIndex}:`);
-    loadedKeyRef.current = key;
-    setHistory({ past: [], present: fig.savedOperations ?? [], future: [] });
+    const fileKey = `${workspaceId}:${path}:${fig.sourceMtimeMs}`;
+    const pageKey = `${fileKey}:${fig.pageIndex}`;
+    if (loadedKeyRef.current === pageKey) return;
+
+    const isNewFileOrRegen = loadedFileKeyRef.current !== fileKey;
+    const wasSamePathRegen =
+      isNewFileOrRegen && loadedFileKeyRef.current.startsWith(`${workspaceId}:${path}:`);
+    loadedKeyRef.current = pageKey;
+    loadedFileKeyRef.current = fileKey;
+
+    setPageDimsMap((prev) => ({ ...prev, [fig.pageIndex]: { widthPt: fig.widthPt, heightPt: fig.heightPt } }));
+
+    if (isNewFileOrRegen) {
+      const seeded: Record<number, EditOperation[]> = {};
+      if (fig.allPagesOperations) {
+        for (const [k, list] of Object.entries(fig.allPagesOperations)) {
+          const idx = Number(k);
+          if (Number.isInteger(idx) && list.length > 0) seeded[idx] = list;
+        }
+      }
+      if (fig.savedOperations && fig.savedOperations.length > 0) {
+        seeded[fig.pageIndex] = fig.savedOperations;
+      }
+      setPageEditsMap(seeded);
+      setHistory({ past: [], present: fig.savedOperations ?? [], future: [] });
+      setDirty(false);
+    } else {
+      // Switching pages inside the same PDF: restore any unsaved in-memory edits for this page!
+      const cachedPageOps = pageEditsMapRef.current[fig.pageIndex];
+      setHistory({ past: [], present: cachedPageOps ?? fig.savedOperations ?? [], future: [] });
+    }
+
     setCustomRegions([]);
     setSelections([]);
     setInlineEditTarget(null);
+    setCommentMode(false);
     setLastMarqueeBbox(null);
-    setDirty(false);
     setPreviewState(null);
-    if (wasSameFile) {
-      toast.show("Figure updated on disk — loaded fresh version.", { variant: "info" });
+    if (wasSamePathRegen) {
+      toast.show("PDF updated on disk — loaded fresh version.", { variant: "info" });
     }
   }, [fig, workspaceId, path, toast]);
+
+  // Keep multi-page edits map in sync with current page's operations
+  useEffect(() => {
+    if (!fig) return;
+    setPageEditsMap((prev) => {
+      const existing = prev[fig.pageIndex];
+      if (existing === operations) return prev;
+      const next = { ...prev };
+      if (operations.length > 0) next[fig.pageIndex] = operations;
+      else delete next[fig.pageIndex];
+      return next;
+    });
+  }, [fig, operations]);
+
+  // Aggregate edits across ALL pages of this PDF for Save & Sync to Agent
+  const allPagesBundles = useMemo<PageEditsBundle[]>(() => {
+    if (!fig) return [];
+    const byPage = new Map<number, EditOperation[]>();
+    for (const [k, list] of Object.entries(pageEditsMap)) {
+      const idx = Number(k);
+      if (Number.isInteger(idx) && list.length > 0) byPage.set(idx, list);
+    }
+    if (operations.length > 0) byPage.set(fig.pageIndex, operations);
+    else byPage.delete(fig.pageIndex);
+
+    return [...byPage.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([pIdx, ops]) => {
+        const dims = pageDimsMap[pIdx] ?? { widthPt: fig.widthPt, heightPt: fig.heightPt };
+        return { pageIndex: pIdx, widthPt: dims.widthPt, heightPt: dims.heightPt, operations: ops };
+      });
+  }, [fig, pageEditsMap, pageDimsMap, operations]);
+
+  const totalEditCount = useMemo(
+    () => allPagesBundles.reduce((sum, p) => sum + p.operations.length, 0),
+    [allPagesBundles],
+  );
 
   useEffect(() => {
     tab?.setModified(dirty);
@@ -958,6 +1029,10 @@ export function FigureEditorView({
     if (!fig || saving) return;
     setSaving(true);
     try {
+      const pagesPayload: Record<string, EditOperation[]> = {};
+      for (const b of allPagesBundles) {
+        if (b.operations.length > 0) pagesPayload[String(b.pageIndex)] = [...b.operations];
+      }
       const res = await saveRpc({
         workspaceId,
         path,
@@ -965,6 +1040,7 @@ export function FigureEditorView({
         mode: customPath ? "copy" : saveMode,
         ...(customPath ? { customOutputPath: customPath } : {}),
         operations,
+        pagesOperations: pagesPayload,
       });
       setDirty(false);
       setSaveAsOpen(false);
@@ -997,6 +1073,8 @@ export function FigureEditorView({
       const res = await revertRpc({ workspaceId, path });
       if (res.reverted) {
         loadedKeyRef.current = "";
+        loadedFileKeyRef.current = "";
+        setPageEditsMap({});
         setHistory({ past: [], present: [], future: [] });
         setCustomRegions([]);
         setDirty(false);
@@ -1043,15 +1121,18 @@ export function FigureEditorView({
   );
   const targetComposer = selectedAgentComposers[0] ?? focusedComposers[0] ?? null;
 
-  // Open Sync modal & auto-detect matching source scripts
+  // Open Sync modal & auto-detect matching source scripts/documents across all edited pages
   const openSyncModal = () => {
     setSyncOpen(true);
     setFindingSources(true);
     const terms: string[] = [];
-    for (const op of operations) {
-      if (op.kind === "delete_text") terms.push(op.text);
-      else if (op.kind === "edit_text") terms.push(op.originalText);
-      else if (op.kind === "move_region" || op.kind === "delete_region") terms.push(...op.containedTexts.slice(0, 3));
+    for (const bundle of allPagesBundles) {
+      for (const op of bundle.operations) {
+        if (op.kind === "delete_text") terms.push(op.text);
+        else if (op.kind === "edit_text") terms.push(op.originalText);
+        else if (op.kind === "move_region" || op.kind === "delete_region") terms.push(...op.containedTexts.slice(0, 3));
+        else if (op.kind === "comment" && op.targetLabel) terms.push(op.targetLabel);
+      }
     }
     void findSources({ workspaceId, path, searchTerms: terms })
       .then((res) => setDetectedSources(res.matches))
@@ -1068,10 +1149,30 @@ export function FigureEditorView({
       widthPt: fig.widthPt,
       heightPt: fig.heightPt,
       operations,
+      pages: allPagesBundles,
       sources: detectedSources,
       extraNote,
     });
-  }, [fig, path, operations, detectedSources, extraNote]);
+  }, [fig, path, operations, allPagesBundles, detectedSources, extraNote]);
+
+  // Render preview PNG for agent (burns numbered amber comment pins into the PNG when comments exist!)
+  const renderAgentPreviewBase64 = async (): Promise<string | undefined> => {
+    if (!fig) return undefined;
+    const hasCommentsOnPage = operations.some((op) => op.kind === "comment");
+    if (!hasCommentsOnPage && previewBase64) return previewBase64;
+    if (operations.length > 0) {
+      const res = await previewRpc({
+        workspaceId,
+        path,
+        pageIndex: fig.pageIndex,
+        dpi: 160,
+        operations,
+        showCommentPins: hasCommentsOnPage,
+      });
+      return res.imageBase64;
+    }
+    return previewBase64 ?? undefined;
+  };
 
   // Attach edits to the currently open chat draft WITHOUT sending!
   const handleAttachToDraft = async (mode: "attachment" | "insert_text") => {
@@ -1084,11 +1185,7 @@ export function FigureEditorView({
     try {
       let previewImagePath: string | undefined;
       if (attachImage) {
-        let imgB64 = previewBase64 ?? undefined;
-        if (!imgB64 && operations.length > 0) {
-          const res = await previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: 150, operations });
-          imgB64 = res.imageBase64;
-        }
+        const imgB64 = await renderAgentPreviewBase64();
         if (imgB64) {
           const savedPrev = await savePreviewPng({ workspaceId, path, imageBase64: imgB64 });
           previewImagePath = savedPrev.previewPath;
@@ -1102,6 +1199,7 @@ export function FigureEditorView({
         widthPt: fig.widthPt,
         heightPt: fig.heightPt,
         operations,
+        pages: allPagesBundles,
         sources: detectedSources,
         extraNote,
         previewImagePath,
@@ -1110,23 +1208,24 @@ export function FigureEditorView({
       if (mode === "attachment") {
         const fileName = basenameOf(path);
         const itemId = `figedit:${path}:${Date.now()}`;
+        const pageSuffix = allPagesBundles.length > 1 ? ` across ${allPagesBundles.length} pages` : "";
         targetComposer.addAttachment({
           sourceId: FIGURE_ATTACHMENT_SOURCE_ID,
           item: {
             id: itemId,
-            identifier: `${fileName} (${operations.length} edits)`,
+            identifier: `${fileName} (${totalEditCount} items)`,
             title: `PDF Edits: ${fileName}`,
-            subtitle: `${operations.length} edit${operations.length === 1 ? "" : "s"}${previewImagePath ? " + preview PNG" : ""}`,
+            subtitle: `${totalEditCount} edit${totalEditCount === 1 ? "" : "s"}${pageSuffix}${previewImagePath ? " + preview PNG" : ""}`,
             url: `https://paseo.local/pdf-editor/${encodeURIComponent(path)}`,
             text: fullPrompt,
             resourceType: "figure_edits",
           },
         });
-        toast.show("Attached figure edits to your current message (not sent yet).", { variant: "success" });
+        toast.show("Attached PDF edits to your current message (not sent yet).", { variant: "success" });
       } else {
         const prefix = targetComposer.prompt.trim().length > 0 ? "\n\n" : "";
         targetComposer.insertText(prefix + fullPrompt);
-        toast.show("Inserted figure edits into your draft message (not sent yet).", { variant: "success" });
+        toast.show("Inserted PDF edits into your draft message (not sent yet).", { variant: "success" });
       }
       setSyncOpen(false);
       void targetComposer.focus().catch(() => {});
@@ -1141,11 +1240,7 @@ export function FigureEditorView({
     if (!selectedAgent || !fig || sendingToAgent) return;
     setSendingToAgent(true);
     try {
-      let imgB64 = attachImage ? previewBase64 ?? undefined : undefined;
-      if (attachImage && !imgB64 && operations.length > 0) {
-        const res = await previewRpc({ workspaceId, path, pageIndex: fig.pageIndex, dpi: 150, operations });
-        imgB64 = res.imageBase64;
-      }
+      const imgB64 = attachImage ? await renderAgentPreviewBase64() : undefined;
       const outcome = await sendEditsToAgent(
         paseo.agents as unknown as SyncAgentsApi,
         selectedAgent.id,
@@ -1153,7 +1248,7 @@ export function FigureEditorView({
         imgB64,
       );
       if (outcome.status === "sent") {
-        toast.show(`Sent ${operations.length} figure edit(s) to ${selectedAgent.title || selectedAgent.provider}.`, {
+        toast.show(`Sent ${totalEditCount} PDF edit/comment item(s) to ${selectedAgent.title || selectedAgent.provider}.`, {
           variant: "success",
         });
         setSyncOpen(false);
@@ -1229,6 +1324,59 @@ export function FigureEditorView({
     [selection, operations],
   );
 
+  const selectedCommentOp = useMemo(
+    () =>
+      selection?.kind === "comment"
+        ? operations.find((op): op is Extract<EditOperation, { kind: "comment" }> => op.kind === "comment" && op.id === selection.id) ??
+          null
+        : null,
+    [selection, operations],
+  );
+
+  // Drop a numbered Agent Comment pin at (xPt, yPt), auto-detecting any element under the pin
+  const handleAddCommentAt = useCallback(
+    (xPt: number, yPt: number, explicitBbox?: BBox, explicitTargetLabel?: string) => {
+      if (!fig) return;
+      let bbox = explicitBbox;
+      let targetLabel = explicitTargetLabel;
+      if (!bbox) {
+        const hitText = fig.texts.find(
+          (t) => xPt >= t.bbox[0] - 2 && xPt <= t.bbox[2] + 2 && yPt >= t.bbox[1] - 2 && yPt <= t.bbox[3] + 2,
+        );
+        if (hitText) {
+          bbox = hitText.bbox;
+          targetLabel = `"${hitText.text.slice(0, 36)}"`;
+        } else {
+          const hitReg = [...allRegions]
+            .reverse()
+            .find((r) => xPt >= r.bbox[0] - 2 && xPt <= r.bbox[2] + 2 && yPt >= r.bbox[1] - 2 && yPt <= r.bbox[3] + 2);
+          if (hitReg) {
+            bbox = hitReg.bbox;
+            targetLabel = hitReg.label;
+          }
+        }
+      }
+      const id = `cmt_${Date.now().toString(36)}_${++addSeqRef.current}`;
+      commitOps((prev) => [
+        ...prev,
+        {
+          kind: "comment",
+          id,
+          text: "",
+          x: xPt,
+          y: yPt,
+          ...(bbox ? { bbox } : {}),
+          ...(targetLabel ? { targetLabel } : {}),
+        },
+      ]);
+      setCommentMode(false);
+      setSelections([{ kind: "comment", id }]);
+      setInlineEditTarget({ kind: "comment", id });
+      setInspectorTab("selected");
+    },
+    [fig, allRegions, commitOps],
+  );
+
   // Multi-selection & group operation helpers
   const groupCtx = useMemo<GroupContext>(
     () => ({
@@ -1240,6 +1388,42 @@ export function FigureEditorView({
     }),
     [fig, allRegions, operations, defaultAlignFor],
   );
+
+  const handleAddCommentOnSelection = useCallback(() => {
+    if (!fig || selections.length === 0) {
+      setCommentMode((v) => !v);
+      return;
+    }
+    const boxes = selections.map((s) => currentBBoxOf(s, groupCtx)).filter((b): b is BBox => b !== null);
+    if (boxes.length === 0) {
+      setCommentMode((v) => !v);
+      return;
+    }
+    const minX = Math.min(...boxes.map((b) => b[0]));
+    const minY = Math.min(...boxes.map((b) => b[1]));
+    const maxX = Math.max(...boxes.map((b) => b[2]));
+    const maxY = Math.max(...boxes.map((b) => b[3]));
+    const unionBox: BBox = [minX, minY, maxX, maxY];
+    const label =
+      selections.length === 1
+        ? describeSelectionItem(selections[0], groupCtx)
+        : `${selections.length} selected items`;
+    const pinX = Math.min(fig.widthPt - 10, Math.max(10, maxX + 4));
+    const pinY = Math.min(fig.heightPt - 10, Math.max(10, minY));
+    handleAddCommentAt(Math.round(pinX * 10) / 10, Math.round(pinY * 10) / 10, unionBox, label);
+  }, [fig, selections, groupCtx, handleAddCommentAt]);
+
+  const handleToggleCommentMode = useCallback(() => {
+    if (commentMode) {
+      setCommentMode(false);
+      return;
+    }
+    if (selections.length > 0 && selections[0].kind !== "comment") {
+      handleAddCommentOnSelection();
+    } else {
+      setCommentMode(true);
+    }
+  }, [commentMode, selections, handleAddCommentOnSelection]);
 
   const handleSelectItem = useCallback(
     (item: SelectionItem, additive: boolean) => {
@@ -1258,17 +1442,21 @@ export function FigureEditorView({
     [],
   );
 
-  const handleStartInlineEdit = useCallback((target: { kind: "text" | "added"; id: string }) => {
+  const handleStartInlineEdit = useCallback((target: { kind: "text" | "added" | "comment"; id: string }) => {
     setSelections([target]);
     setInlineEditTarget(target);
     setInspectorTab("selected");
   }, []);
 
   const handleInlineTextChange = useCallback(
-    (target: { kind: "text" | "added"; id: string }, text: string) => {
+    (target: { kind: "text" | "added" | "comment"; id: string }, text: string) => {
       if (target.kind === "text") {
         const textEl = fig?.texts.find((t) => t.id === target.id);
         if (textEl) upsertTextEdit(textEl, { newText: text });
+      } else if (target.kind === "comment") {
+        commitOps((prev) =>
+          prev.map((op) => (op.kind === "comment" && op.id === target.id ? { ...op, text } : op)),
+        );
       } else {
         commitOps((prev) =>
           prev.map((op) => (op.kind === "add_text" && op.id === target.id ? { ...op, text } : op)),
@@ -1390,24 +1578,28 @@ export function FigureEditorView({
   const kbRef = useRef({
     selections,
     inlineEditTarget,
+    commentMode,
     canUndo: undoStack.length > 0,
     canRedo: redoStack.length > 0,
     handleUndo,
     handleRedo,
     handleSave,
     openSaveAsModal,
+    handleToggleCommentMode,
     handleGroupNudge,
     handleGroupDelete,
   });
   kbRef.current = {
     selections,
     inlineEditTarget,
+    commentMode,
     canUndo: undoStack.length > 0,
     canRedo: redoStack.length > 0,
     handleUndo,
     handleRedo,
     handleSave,
     openSaveAsModal,
+    handleToggleCommentMode,
     handleGroupNudge,
     handleGroupDelete,
   };
@@ -1416,6 +1608,7 @@ export function FigureEditorView({
     return attachKeyboardShortcuts({
       hasSelection: () => kbRef.current.selections.length > 0,
       isInlineEditing: () => kbRef.current.inlineEditTarget !== null,
+      isCommentMode: () => kbRef.current.commentMode,
       canUndo: () => kbRef.current.canUndo,
       canRedo: () => kbRef.current.canRedo,
       onUndo: () => kbRef.current.handleUndo(),
@@ -1425,9 +1618,11 @@ export function FigureEditorView({
       onZoomIn: () => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100)),
       onZoomOut: () => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100)),
       onZoomReset: () => setZoom(1.0),
+      onToggleComment: () => kbRef.current.handleToggleCommentMode(),
       onNudge: (dx, dy) => kbRef.current.handleGroupNudge(dx, dy),
       onDelete: () => kbRef.current.handleGroupDelete(),
       onEscape: () => {
+        setCommentMode(false);
         setInlineEditTarget(null);
         setSelections([]);
         setLastMarqueeBbox(null);
@@ -1641,8 +1836,29 @@ export function FigureEditorView({
               </ToolbarIconBtn>
             </View>
 
-            {/* Undo/Redo, Reload, Save & Save As, Sync to Code, Help */}
+            {/* Comment Pin, Undo/Redo, Reload, Save & Save As, Sync to Agent, Help */}
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: isCompact ? 4 : 6 }}>
+              <ToolbarIconBtn
+                tooltip={
+                  commentMode
+                    ? "Cancel comment placement (Esc)"
+                    : selections.length > 0 && selections[0].kind !== "comment"
+                      ? formatShortcutLabel("Comment on selection for Agent", "C", "C")
+                      : formatShortcutLabel("Add Agent Comment pin", "C", "C")
+                }
+                style={[
+                  pill(false),
+                  {
+                    paddingHorizontal: 7,
+                    borderColor: commentMode ? "#f59e0b" : theme.colors.border,
+                    backgroundColor: commentMode ? "rgba(245, 158, 11, 0.18)" : theme.colors.surface1,
+                  },
+                ]}
+                theme={theme}
+                onPress={handleToggleCommentMode}
+              >
+                <Icon name="MessageSquarePlus" size={15} color={commentMode ? "#d97706" : theme.colors.foreground} />
+              </ToolbarIconBtn>
               <ToolbarIconBtn
                 tooltip={formatShortcutLabel("Undo", "⌘Z", "Ctrl+Z")}
                 disabled={!undoStack.length}
@@ -1688,11 +1904,11 @@ export function FigureEditorView({
                 <Icon name="FileOutput" size={14} color={theme.colors.foreground} />
               </ToolbarIconBtn>
               <Pressable
-                style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
-                disabled={operations.length === 0}
+                style={[pill(true), { opacity: totalEditCount > 0 ? 1 : 0.45 }]}
+                disabled={totalEditCount === 0}
                 onPress={openSyncModal}
               >
-                <Text style={pillText(true)}>{isCompact ? `Sync (${operations.length})` : `Sync to Code (${operations.length})`}</Text>
+                <Text style={pillText(true)}>{isCompact ? `Sync (${totalEditCount})` : `Sync to Agent (${totalEditCount})`}</Text>
               </Pressable>
               <ToolbarIconBtn
                 tooltip="Help & Shortcuts"
@@ -1743,6 +1959,7 @@ export function FigureEditorView({
                 displayHeight={displayHeight}
                 showOutlines={false}
                 isTouch={isTouch}
+                commentMode={commentMode}
                 texts={fig.texts}
                 regions={allRegions}
                 operations={operations}
@@ -1765,6 +1982,7 @@ export function FigureEditorView({
                 onMoveItemOrGroup={handleMoveItemOrGroup}
                 onMarqueeSelect={handleMarqueeSelect}
                 onAddTextAt={handleAddTextAt}
+                onAddCommentAt={handleAddCommentAt}
               />
             </View>
           ) : (
@@ -1779,6 +1997,7 @@ export function FigureEditorView({
                   displayHeight={displayHeight}
                   showOutlines={false}
                   isTouch={isTouch}
+                  commentMode={commentMode}
                   texts={fig.texts}
                   regions={allRegions}
                   operations={operations}
@@ -1800,6 +2019,7 @@ export function FigureEditorView({
                   onMoveItemOrGroup={handleMoveItemOrGroup}
                   onMarqueeSelect={handleMarqueeSelect}
                   onAddTextAt={handleAddTextAt}
+                  onAddCommentAt={handleAddCommentAt}
                 />
               </ScrollView>
             </ScrollView>
@@ -1830,7 +2050,9 @@ export function FigureEditorView({
                     ? selectedRegion.label
                     : selectedAddedOp
                       ? `"${selectedAddedOp.text}"`
-                      : "Selected"}
+                      : selectedCommentOp
+                        ? `Comment: "${selectedCommentOp.text || "New comment"}"`
+                        : "Selected"}
             </Text>
             <View style={{ flexDirection: "row", gap: 6 }}>
               <Pressable
@@ -2496,13 +2718,62 @@ export function FigureEditorView({
                       </Pressable>
                     </View>
                   </View>
+                ) : selectedCommentOp ? (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ color: "#d97706", fontSize: 13, fontWeight: "700" }}>
+                        Agent Comment Pin
+                      </Text>
+                      <Pressable
+                        style={pill(false, "danger")}
+                        onPress={() => {
+                          removeOpById(selectedCommentOp.id);
+                          setSelections([]);
+                        }}
+                      >
+                        <Text style={pillText(false, "danger")}>Remove</Text>
+                      </Pressable>
+                    </View>
+                    {selectedCommentOp.targetLabel && (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        Anchored to: {selectedCommentOp.targetLabel}
+                      </Text>
+                    )}
+                    <TextInput
+                      multiline
+                      placeholder="Write an instruction for the agent (e.g. remove bar outlines, change layout)…"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      value={selectedCommentOp.text}
+                      onChangeText={(txt) =>
+                        commitOps((prev) =>
+                          prev.map((op) =>
+                            op.kind === "comment" && op.id === selectedCommentOp.id ? { ...op, text: txt } : op,
+                          ),
+                        )
+                      }
+                      style={{
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderWidth: 1,
+                        borderColor: "#f59e0b",
+                        borderRadius: 6,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        minHeight: 72,
+                        fontSize: 12,
+                      }}
+                    />
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+                      Agent comment pins are never printed into saved PDFs. They appear as numbered pins on the preview sent via Sync to Agent.
+                    </Text>
+                  </View>
                 ) : (
                   <View style={{ gap: 10 }}>
                     <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Quick Guide</Text>
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-                      • Double-click text to edit inline, or double-click empty space to add a new label.{"\n"}
-                      • Drag a rectangle (or Shift+Click) to multi-select elements, move together, or align.{"\n"}
-                      • Use arrow keys (← ↑ ↓ →) to nudge, ⌘Z / ⇧⌘Z to undo/redo, and ⌘S to save.{"\n"}
+                      • Double-click text to edit inline (Shift+Enter for new line), or double-click empty space to add a label.{"\n"}
+                      • Click the Comment Pin icon (or press C) to drop visual instructions for your agent without altering the saved PDF.{"\n"}
+                      • Drag a rectangle (or Shift+Click) to multi-select, move together, or align.{"\n"}
                       • Pinch to zoom at high DPI and two-finger swipe to scroll.
                     </Text>
 
@@ -2726,9 +2997,9 @@ export function FigureEditorView({
         </View>
         )}
 
-      {/* Sync to Code Modal */}
+      {/* Sync to Agent Modal */}
       <Modal
-        title="Sync Visual Edits to Code"
+        title="Sync Visual Edits to Agent"
         icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
         open={syncOpen}
         onOpenChange={setSyncOpen}
@@ -2737,19 +3008,20 @@ export function FigureEditorView({
           <ScrollView style={{ maxHeight: Math.min(540, Math.round(winHeight * 0.72)) }}>
             <View style={{ gap: 14 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-              Attach your recorded visual edits to the chat message you are writing (without sending), or send them immediately to an agent.
+              Attach your recorded visual edits and comment pins
+              {allPagesBundles.length > 1 ? ` (across ${allPagesBundles.length} pages)` : ""} to the chat message you are writing (without sending), or send them immediately to an agent.
             </Text>
 
-            {/* Detected source scripts */}
+            {/* Detected source files (scripts, LaTeX, Typst, Quarto, Markdown, HTML/React) */}
             <View style={{ gap: 6 }}>
               <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>
-                Detected Source Script(s)
+                Detected Source File(s)
               </Text>
               {findingSources ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Scanning workspace scripts…</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Scanning workspace source files…</Text>
               ) : detectedSources.length === 0 ? (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  No matching script auto-detected (the agent will locate it in the workspace).
+                  No matching source file auto-detected (works for standalone PDFs too, or the agent can locate the source).
                 </Text>
               ) : (
                 detectedSources.slice(0, 3).map((s) => (
@@ -2928,9 +3200,10 @@ export function FigureEditorView({
 
               <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Toolbar & Syncing</Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save / Save As</Text>: instant vector PDF export (overwrite automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Agent Comment Pin (C)</Text>: drop numbered visual instruction pins anywhere on the PDF (or on the selected item). Pins are never printed into saved PDFs—they appear on the preview image sent to your agent.{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Save / Save As</Text>: instant vector PDF export across all edited pages (overwrite automatically saves a `.orig.pdf` backup so you can revert anytime).{"\n"}
                 • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Reload (↻)</Text>: manually re-read the PDF from disk if an external script updated it.{"\n"}
-                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Code</Text>: attach your exact edits + target preview PNG to your current chat draft without sending, or send directly to an agent.
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Agent</Text>: attach edits & comments from all modified pages + target preview PNG to your current chat draft without sending, or send directly to an agent.
               </Text>
             </View>
           </ScrollView>

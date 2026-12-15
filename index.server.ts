@@ -63,9 +63,9 @@ export default function contribute(server: PluginServerContext) {
     const { absPath, relPath } = await resolveWorkspaceFile(root, path);
     const backup = backupPathFor(absPath);
     const hasBackup = existsSync(backup);
-    const sidecar = await readSidecarState(absPath, pageIndex);
+    const allSidecar = await readAllSidecarPages(absPath);
     // Use original backup only when our sidecar matches the current file (not regenerated externally by an agent)
-    const useBackup = hasBackup && sidecar.isFresh;
+    const useBackup = hasBackup && allSidecar.isFresh;
     const sourceFile = useBackup ? backup : absPath;
     if (!existsSync(sourceFile)) {
       throw new Error(`File not found: ${relPath}`);
@@ -76,9 +76,7 @@ export default function contribute(server: PluginServerContext) {
       pageIndex,
       dpi,
     });
-    const rawSaved = sidecar.isFresh
-      ? (inspected.pageIndex === pageIndex ? sidecar.operations : (await readSidecarState(absPath, inspected.pageIndex)).operations)
-      : [];
+    const rawSaved = allSidecar.isFresh ? (allSidecar.pages[String(inspected.pageIndex)] ?? []) : [];
     // Prune any stale text operations whose original text no longer exists at that id/bbox
     const textMap = new Map(inspected.texts.map((t) => [t.id, t]));
     const savedOperations = rawSaved.filter((op) => {
@@ -92,18 +90,25 @@ export default function contribute(server: PluginServerContext) {
       }
       return true;
     });
+    const allPagesOperations: Record<string, typeof savedOperations> = allSidecar.isFresh ? { ...allSidecar.pages } : {};
+    if (savedOperations.length > 0) {
+      allPagesOperations[String(inspected.pageIndex)] = savedOperations;
+    } else {
+      delete allPagesOperations[String(inspected.pageIndex)];
+    }
     const sidecarRel = relative(root, sidecarPathFor(absPath)).split(sep).join("/");
     return {
       path: relPath,
       ...inspected,
       savedOperations,
+      allPagesOperations,
       hasBackup: useBackup,
       sidecarPath: sidecarRel,
       sourceMtimeMs: Math.round(srcStat?.mtimeMs ?? Date.now()),
     };
   });
 
-  server.handle(previewFigureRpc, async ({ workspaceId, path, pageIndex, dpi, operations }, { paseo }) => {
+  server.handle(previewFigureRpc, async ({ workspaceId, path, pageIndex, dpi, operations, showCommentPins }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
     const { absPath } = await resolveWorkspaceFile(root, path);
     const backup = backupPathFor(absPath);
@@ -114,10 +119,11 @@ export default function contribute(server: PluginServerContext) {
       pageIndex,
       dpi,
       operations,
+      showCommentPins: Boolean(showCommentPins),
     });
   });
 
-  server.handle(saveFigureRpc, async ({ workspaceId, path, pageIndex, mode, customOutputPath, operations }, { paseo }) => {
+  server.handle(saveFigureRpc, async ({ workspaceId, path, pageIndex, mode, customOutputPath, operations, pagesOperations }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
     const { absPath, relPath } = await resolveWorkspaceFile(root, path);
     const backup = backupPathFor(absPath);
@@ -147,8 +153,14 @@ export default function contribute(server: PluginServerContext) {
       throw new Error(`Source file not found: ${relPath}`);
     }
 
-    // Merge all pages' saved edits with the current page's edits so multi-page PDFs never lose edits on other pages!
+    // Merge all pages' saved edits with the client's multi-page map and current page's edits
     const mergedPages: Record<string, typeof operations> = allSidecar.isFresh ? { ...allSidecar.pages } : {};
+    if (pagesOperations) {
+      for (const [k, list] of Object.entries(pagesOperations)) {
+        if (list.length > 0) mergedPages[k] = list;
+        else delete mergedPages[k];
+      }
+    }
     if (operations.length > 0) {
       mergedPages[String(pageIndex)] = operations;
     } else {
@@ -165,7 +177,7 @@ export default function contribute(server: PluginServerContext) {
       pagesOperations: mergedPages,
     });
 
-    const sidecarAbs = await writeSidecarOperations(absPath, relPath, pageIndex, operations);
+    const sidecarAbs = await writeSidecarOperations(absPath, relPath, pageIndex, operations, mergedPages);
     return {
       savedPath: relative(root, saved.savedPath).split(sep).join("/"),
       backupPath: saved.backupPath ? relative(root, saved.backupPath).split(sep).join("/") : null,
