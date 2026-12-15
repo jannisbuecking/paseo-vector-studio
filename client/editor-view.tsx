@@ -32,6 +32,7 @@ import {
   type WorkspaceAgentInfo,
 } from "./agent-sync";
 import { FigureCanvas, selectionKey, type DrawToolKind, type SelectionItem } from "./canvas";
+import { HtmlStudioView } from "./html-studio";
 import { PageStrip } from "./page-strip";
 import {
   attachKeyboardShortcuts,
@@ -500,7 +501,26 @@ function ToolbarIconBtn({
   );
 }
 
-export function FigureEditorView({
+export function FigureEditorView(props: FigureEditorViewProps) {
+  const lower = props.path.toLowerCase();
+  if (Platform.OS === "web" && (lower.endsWith(".html") || lower.endsWith(".htm"))) {
+    return (
+      <HtmlStudioView
+        workspaceId={props.workspaceId}
+        path={props.path}
+        theme={props.theme}
+        layout={props.layout}
+        revision={props.revision}
+        tab={props.tab}
+        attachmentSourceId={FIGURE_ATTACHMENT_SOURCE_ID}
+        onBack={props.onBack}
+      />
+    );
+  }
+  return <VectorDocumentEditorView {...props} />;
+}
+
+function VectorDocumentEditorView({
   workspaceId,
   path,
   theme,

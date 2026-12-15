@@ -9,6 +9,7 @@ import {
   listImagesRpc,
   pageOpRpc,
   previewFigureRpc,
+  readHtmlRpc,
   revertFigureRpc,
   saveFigureRpc,
   savePreviewPngRpc,
@@ -20,6 +21,7 @@ import {
   type TextElement,
 } from "./shared/contracts";
 import { backupPathFor, editedCopyPathFor, resolveWorkspaceFile, sidecarPathFor, workspaceRoot } from "./server/paths";
+import { bundleHtmlForLivePreview } from "./server/html-bundle";
 import { FigureWorkerClient } from "./server/worker-client";
 import {
   findLikelySourceScripts,
@@ -321,6 +323,19 @@ export default function contribute(server: PluginServerContext) {
     const root = await workspaceRoot(paseo, workspaceId);
     const images = await listWorkspaceImages(root, query);
     return { images };
+  });
+
+  server.handle(readHtmlRpc, async ({ workspaceId, path }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, relPath } = await resolveWorkspaceFile(root, path);
+    if (!existsSync(absPath)) {
+      throw new Error(`File not found: ${relPath}`);
+    }
+    const bundled = await bundleHtmlForLivePreview(root, absPath);
+    return {
+      path: relPath,
+      ...bundled,
+    };
   });
 
   server.handle(searchFigureAttachmentsRpc, async () => {

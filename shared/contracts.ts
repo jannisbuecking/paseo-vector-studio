@@ -367,6 +367,20 @@ export const listImagesRpc = defineRpc({
   }),
 });
 
+export const readHtmlRpc = defineRpc({
+  name: "fig.read_html",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+  }),
+  output: z.object({
+    path: z.string(),
+    html: z.string(),
+    linkedFiles: z.array(z.string()),
+    mtimeMs: z.number(),
+  }),
+});
+
 export const searchFigureAttachmentsRpc = defineRpc({
   name: "fig.attachments",
   input: z.object({

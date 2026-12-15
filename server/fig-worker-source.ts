@@ -1000,14 +1000,20 @@ def extract_text_elements(page: pymupdf.Page, pix: pymupdf.Pixmap | None, scale:
                 cur_pos = 0
                 for idx, sp in enumerate(grp):
                     txt = sp["text"]
+                    pad_before = 0.0
                     if idx > 0:
                         prev_sp = grp[idx - 1]
                         gap = sp["bbox"][0] - prev_sp["bbox"][2]
+                        est_space = max(2.2, float(prev_sp["size"]) * 0.27)
                         if gap > prev_sp["size"] * 0.16 and parts and not parts[-1].endswith(" ") and not txt.startswith(" "):
                             parts.append(" ")
                             if rich_spans:
                                 rich_spans[-1]["end"] += 1
                             cur_pos += 1
+                            pad_before = max(0.0, gap - est_space)
+                        elif gap > 0.4:
+                            # Preserve CSS inline padding (e.g., <code> padding or <li> bullet indent) even when prev ended with space
+                            pad_before = gap
                     span_start = cur_pos
                     parts.append(txt)
                     cur_pos += len(txt)
@@ -1022,6 +1028,7 @@ def extract_text_elements(page: pymupdf.Page, pix: pymupdf.Pixmap | None, scale:
                             "bold": is_bold_font(fn, fl),
                             "italic": is_italic_font(fn, fl),
                             "color": rgb_int_to_hex(int(sp.get("color", 0))),
+                            "padBefore": round(pad_before, 2),
                         }
                     )
 
@@ -1688,9 +1695,10 @@ def _build_styled_runs_for_edit(
         "color": str(orig_el.get("color", "#111111")),
     }
 
-    # Build per-character style table for orig_text
+    # Build per-character style table for orig_text (plus exact inter-span CSS padding offsets on span start indices)
     n_orig = len(orig_text)
     char_styles: list[dict[str, Any]] = [default_style] * max(1, n_orig)
+    char_pads: list[float] = [0.0] * max(1, n_orig)
     for sp in spans:
         st = {
             "fontName": str(sp.get("fontName", default_style["fontName"])),
@@ -1701,6 +1709,8 @@ def _build_styled_runs_for_edit(
         }
         s0 = max(0, min(n_orig, int(sp["start"])))
         s1 = max(s0, min(n_orig, int(sp["end"])))
+        if s0 < len(char_pads):
+            char_pads[s0] = float(sp.get("padBefore", 0.0))
         for idx in range(s0, s1):
             char_styles[idx] = st
 
@@ -1727,30 +1737,36 @@ def _build_styled_runs_for_edit(
             out["italic"] = target_italic
         return out
 
-    # Diff orig_text -> new_text to preserve every unchanged span's formatting and inherit style on edits!
+    # Diff orig_text -> new_text to preserve every unchanged span's formatting and exact CSS inter-span padding!
     sm = difflib.SequenceMatcher(None, orig_text, new_text, autojunk=False)
     new_char_styles: list[dict[str, Any]] = []
+    new_char_pads: list[float] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             for k in range(i1, i2):
-                new_char_styles.append(_apply_overrides(char_styles[min(k, len(char_styles) - 1)]))
+                idx = min(k, len(char_styles) - 1)
+                new_char_styles.append(_apply_overrides(char_styles[idx]))
+                new_char_pads.append(char_pads[idx])
         elif tag == "replace":
-            # Inherit the dominant/first style of the replaced original slice
             rep_slice = char_styles[i1 : min(i2, len(char_styles))] or [default_style]
             base_st = _apply_overrides(rep_slice[0])
-            for _ in range(j2 - j1):
+            lead_pad = char_pads[i1] if i1 < len(char_pads) else 0.0
+            for offset_j in range(j2 - j1):
                 new_char_styles.append(base_st)
+                new_char_pads.append(lead_pad if offset_j == 0 else 0.0)
         elif tag == "insert":
             ref_idx = i1 - 1 if i1 > 0 else min(i1, len(char_styles) - 1)
             base_st = _apply_overrides(char_styles[max(0, ref_idx)])
             for _ in range(j2 - j1):
                 new_char_styles.append(base_st)
+                new_char_pads.append(0.0)
 
-    # Collapse adjacent characters with identical styles into compact runs
+    # Collapse adjacent characters with identical styles into compact runs (splitting when padBefore > 0.25)
     runs: list[dict[str, Any]] = []
-    for ch, st in zip(new_text, new_char_styles):
+    for ch, st, pad in zip(new_text, new_char_styles, new_char_pads):
         if (
             runs
+            and pad <= 0.25
             and runs[-1]["fontName"] == st["fontName"]
             and runs[-1]["fontSize"] == st["fontSize"]
             and runs[-1]["bold"] == st["bold"]
@@ -1759,7 +1775,7 @@ def _build_styled_runs_for_edit(
         ):
             runs[-1]["text"] += ch
         else:
-            runs.append({**st, "text": ch})
+            runs.append({**st, "text": ch, "padBefore": pad})
     return runs
 
 
@@ -1779,8 +1795,8 @@ def draw_rich_text(
     pr = page.rect
     base_ox, base_oy = float(origin[0]), float(origin[1])
 
-    # Resolve font objects for a styled chunk
-    def _resolve_glyph_runs(run: dict[str, Any], text_piece: str) -> list[tuple[pymupdf.Font, str, float, str]]:
+    # Resolve font objects for a styled chunk (tuple: font, text, fontsize, color, pad_before)
+    def _resolve_glyph_runs(run: dict[str, Any], text_piece: str, pad_before: float = 0.0) -> list[tuple[pymupdf.Font, str, float, str, float]]:
         fn = run["fontName"]
         fs = float(run["fontSize"])
         b = bool(run["bold"])
@@ -1788,10 +1804,11 @@ def draw_rich_text(
         col = str(run["color"])
         emb = _select_embedded_candidates(embedded_fonts, fn, b, it)
         primary, fallback, mono = _choose_font_pair(b, it, _font_family(fn))
-        return [(fobj, rt, fs, col) for fobj, rt in _split_font_runs(text_piece, emb, primary, fallback, mono)]
+        split = _split_font_runs(text_piece, emb, primary, fallback, mono)
+        return [(fobj, rt, fs, col, pad_before if idx == 0 else 0.0) for idx, (fobj, rt) in enumerate(split)]
 
-    def _measure_piece(piece_runs: list[tuple[pymupdf.Font, str, float, str]]) -> float:
-        return sum(f.text_length(rt, fontsize=fs) for f, rt, fs, _ in piece_runs)
+    def _measure_piece(piece_runs: list[tuple[pymupdf.Font, str, float, str, float]]) -> float:
+        return sum(pad + f.text_length(rt, fontsize=fs) for f, rt, fs, _, pad in piece_runs)
 
     # Split styled_runs on explicit '\\n' into hard lines
     hard_lines: list[list[dict[str, Any]]] = [[]]
@@ -1801,24 +1818,24 @@ def draw_rich_text(
             if idx > 0:
                 hard_lines.append([])
             if part:
-                hard_lines[-1].append({**run, "text": part})
+                hard_lines[-1].append({**run, "text": part, "padBefore": float(run.get("padBefore", 0.0)) if idx == 0 else 0.0})
 
     # Convert each hard line into visual lines (word-wrapping if wrap_width is set)
-    visual_lines: list[list[tuple[pymupdf.Font, str, float, str]]] = []
+    visual_lines: list[list[tuple[pymupdf.Font, str, float, str, float]]] = []
     for hline in hard_lines:
         if not hline:
             visual_lines.append([])
             continue
         if wrap_width is None or wrap_width <= 20.0:
-            glyphs: list[tuple[pymupdf.Font, str, float, str]] = []
+            glyphs: list[tuple[pymupdf.Font, str, float, str, float]] = []
             for r in hline:
-                glyphs.extend(_resolve_glyph_runs(r, r["text"]))
+                glyphs.extend(_resolve_glyph_runs(r, r["text"], float(r.get("padBefore", 0.0))))
             visual_lines.append(glyphs)
             continue
 
         # Tokenize into alternating non-space word tokens and space tokens, preserving styles inside mixed-style words
-        tokens: list[tuple[bool, list[tuple[pymupdf.Font, str, float, str]], float]] = []
-        cur_word: list[tuple[pymupdf.Font, str, float, str]] = []
+        tokens: list[tuple[bool, list[tuple[pymupdf.Font, str, float, str, float]], float]] = []
+        cur_word: list[tuple[pymupdf.Font, str, float, str, float]] = []
         cur_is_space: bool | None = None
 
         def _flush_tok() -> None:
@@ -1829,15 +1846,16 @@ def draw_rich_text(
             cur_is_space = None
 
         for r in hline:
-            for seg in re.findall(r"\\s+|\\S+", r["text"]):
+            r_pad = float(r.get("padBefore", 0.0))
+            for seg_idx, seg in enumerate(re.findall(r"\\s+|\\S+", r["text"])):
                 is_sp = seg.isspace()
                 if cur_is_space is not None and is_sp != cur_is_space:
                     _flush_tok()
                 cur_is_space = is_sp
-                cur_word.extend(_resolve_glyph_runs(r, seg))
+                cur_word.extend(_resolve_glyph_runs(r, seg, r_pad if seg_idx == 0 else 0.0))
         _flush_tok()
 
-        cur_line: list[tuple[pymupdf.Font, str, float, str]] = []
+        cur_line: list[tuple[pymupdf.Font, str, float, str, float]] = []
         cur_w = 0.0
         max_w = wrap_width * 1.03
         for is_sp, seg_glyphs, seg_w in tokens:
@@ -1848,8 +1866,10 @@ def draw_rich_text(
                 while cur_line and cur_line[-1][1].isspace():
                     cur_line.pop()
                 visual_lines.append(cur_line)
-                cur_line = list(seg_glyphs)
-                cur_w = seg_w
+                # Drop leading CSS pad on newly wrapped line start
+                first = seg_glyphs[0]
+                cur_line = [(first[0], first[1], first[2], first[3], 0.0), *seg_glyphs[1:]]
+                cur_w = _measure_piece(cur_line)
             else:
                 cur_line.extend(seg_glyphs)
                 cur_w += seg_w
@@ -1888,7 +1908,9 @@ def draw_rich_text(
         oy = max(pr.y0 + max_fs * 0.85, min(oy, pr.y1 - 1.0))
 
         cur_pos = pymupdf.Point(ox, oy)
-        for font_obj, run_text, fs, col_hex in vline:
+        for font_obj, run_text, fs, col_hex, pad_before in vline:
+            if pad_before > 0.0:
+                cur_pos = pymupdf.Point(cur_pos.x + pad_before, cur_pos.y)
             tw = writers.get(col_hex)
             if tw is None:
                 tw = pymupdf.TextWriter(pr, color=hex_to_rgb_tuple(col_hex))
