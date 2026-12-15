@@ -124,6 +124,29 @@ export const commentOpSchema = z.object({
   targetLabel: z.string().optional(),
 });
 
+export const addShapeOpSchema = z.object({
+  kind: z.literal("add_shape"),
+  id: z.string(),
+  shapeType: z.enum(["arrow", "rect", "line"]),
+  x0: z.number(),
+  y0: z.number(),
+  x1: z.number(),
+  y1: z.number(),
+  strokeColor: z.string(),
+  fillColor: z.string().nullable().optional(),
+  strokeWidth: z.number().default(1.5),
+});
+
+export const addImageOpSchema = z.object({
+  kind: z.literal("add_image"),
+  id: z.string(),
+  imagePath: z.string(),
+  x: z.number(),
+  y: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+
 export const editOperationSchema = z.discriminatedUnion("kind", [
   deleteTextOpSchema,
   editTextOpSchema,
@@ -131,6 +154,8 @@ export const editOperationSchema = z.discriminatedUnion("kind", [
   moveRegionOpSchema,
   deleteRegionOpSchema,
   commentOpSchema,
+  addShapeOpSchema,
+  addImageOpSchema,
 ]);
 
 export type BBox = z.infer<typeof bboxSchema>;
@@ -266,9 +291,78 @@ export const savePreviewPngRpc = defineRpc({
     workspaceId: z.string(),
     path: z.string(),
     imageBase64: z.string(),
+    pageNumber: z.number().int().min(1).optional(),
   }),
   output: z.object({
     previewPath: z.string(),
+  }),
+});
+
+export const pageThumbnailSchema = z.object({
+  pageIndex: z.number(),
+  widthPt: z.number(),
+  heightPt: z.number(),
+  rotation: z.number(),
+  imageDataUri: z.string(),
+});
+export type PageThumbnail = z.infer<typeof pageThumbnailSchema>;
+
+export const thumbnailsRpc = defineRpc({
+  name: "fig.thumbnails",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    maxPages: z.number().int().min(1).max(60).default(40),
+  }),
+  output: z.object({
+    pageCount: z.number(),
+    thumbnails: z.array(pageThumbnailSchema),
+  }),
+});
+
+export const pageOpActionSchema = z.enum([
+  "rotate_cw",
+  "rotate_ccw",
+  "duplicate",
+  "delete",
+  "move_up",
+  "move_down",
+  "insert_blank",
+]);
+export type PageOpAction = z.infer<typeof pageOpActionSchema>;
+
+export const pageOpRpc = defineRpc({
+  name: "fig.page_op",
+  input: z.object({
+    workspaceId: z.string(),
+    path: z.string(),
+    pageIndex: z.number().int().min(0),
+    action: pageOpActionSchema,
+  }),
+  output: z.object({
+    pageCount: z.number(),
+    newPageIndex: z.number(),
+    createdBackup: z.boolean(),
+  }),
+});
+
+export const workspaceImageEntrySchema = z.object({
+  path: z.string(),
+  name: z.string(),
+  folder: z.string(),
+  ext: z.string(),
+  sizeBytes: z.number(),
+});
+export type WorkspaceImageEntry = z.infer<typeof workspaceImageEntrySchema>;
+
+export const listImagesRpc = defineRpc({
+  name: "fig.list_images",
+  input: z.object({
+    workspaceId: z.string(),
+    query: z.string().optional(),
+  }),
+  output: z.object({
+    images: z.array(workspaceImageEntrySchema),
   }),
 });
 

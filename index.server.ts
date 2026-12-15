@@ -6,11 +6,16 @@ import {
   findSourcesRpc,
   inspectFigureRpc,
   listFiguresRpc,
+  listImagesRpc,
+  pageOpRpc,
   previewFigureRpc,
   revertFigureRpc,
   saveFigureRpc,
   savePreviewPngRpc,
   searchFigureAttachmentsRpc,
+  thumbnailsRpc,
+  type EditOperation,
+  type PageThumbnail,
   type RegionCandidate,
   type TextElement,
 } from "./shared/contracts";
@@ -19,8 +24,10 @@ import { FigureWorkerClient } from "./server/worker-client";
 import {
   findLikelySourceScripts,
   listWorkspaceFigures,
+  listWorkspaceImages,
   readAllSidecarPages,
   readSidecarState,
+  remapPageOperationsMap,
   revertFigureBackup,
   writeSidecarOperations,
 } from "./server/workspace";
@@ -48,6 +55,34 @@ interface WorkerSaveResult {
   savedPath: string;
   backupPath: string | null;
   createdBackup: boolean;
+}
+
+interface WorkerThumbnailsResult {
+  pageCount: number;
+  thumbnails: PageThumbnail[];
+}
+
+interface WorkerPageOpResult {
+  pageCount: number;
+  newPageIndex: number;
+  createdBackup: boolean;
+}
+
+/** Securely resolve any workspace-relative image paths inside `add_image` operations before passing to Python. */
+async function enrichOperationsWithAbsImages(
+  root: string,
+  ops: readonly EditOperation[],
+): Promise<Array<Record<string, unknown>>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const op of ops) {
+    if (op.kind === "add_image") {
+      const resolved = await resolveWorkspaceFile(root, op.imagePath);
+      out.push({ ...op, absImagePath: resolved.absPath });
+    } else {
+      out.push(op as unknown as Record<string, unknown>);
+    }
+  }
+  return out;
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -114,11 +149,12 @@ export default function contribute(server: PluginServerContext) {
     const backup = backupPathFor(absPath);
     const sidecar = await readSidecarState(absPath, pageIndex);
     const sourceFile = existsSync(backup) && sidecar.isFresh ? backup : absPath;
+    const enrichedOps = await enrichOperationsWithAbsImages(root, operations);
     return worker.call<WorkerPreviewResult>("preview", {
       filePath: sourceFile,
       pageIndex,
       dpi,
-      operations,
+      operations: enrichedOps,
       showCommentPins: Boolean(showCommentPins),
     });
   });
@@ -167,14 +203,20 @@ export default function contribute(server: PluginServerContext) {
       delete mergedPages[String(pageIndex)];
     }
 
+    const enrichedCurrent = await enrichOperationsWithAbsImages(root, operations);
+    const enrichedPages: Record<string, Array<Record<string, unknown>>> = {};
+    for (const [k, list] of Object.entries(mergedPages)) {
+      enrichedPages[k] = await enrichOperationsWithAbsImages(root, list);
+    }
+
     const saved = await worker.call<WorkerSaveResult>("save", {
       filePath: sourceFile,
       outputPath: targetAbs,
       backupPath: isOverwrite ? backup : null,
       refreshBackup: isOverwrite && !hasFreshBackup,
       pageIndex,
-      operations,
-      pagesOperations: mergedPages,
+      operations: enrichedCurrent,
+      pagesOperations: enrichedPages,
     });
 
     const sidecarAbs = await writeSidecarOperations(absPath, relPath, pageIndex, operations, mergedPages);
@@ -200,15 +242,76 @@ export default function contribute(server: PluginServerContext) {
     return { matches };
   });
 
-  server.handle(savePreviewPngRpc, async ({ workspaceId, path, imageBase64 }, { paseo }) => {
+  server.handle(savePreviewPngRpc, async ({ workspaceId, path, imageBase64, pageNumber }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
     const { absPath } = await resolveWorkspaceFile(root, path);
     const previewDir = join(dirname(absPath), ".figedit");
     await mkdir(previewDir, { recursive: true });
     const stem = basename(absPath).replace(/\.(pdf|svg)$/i, "");
-    const outAbs = join(previewDir, `${stem}_target_preview.png`);
+    const suffix = pageNumber ? `_p${pageNumber}_target_preview.png` : "_target_preview.png";
+    const outAbs = join(previewDir, `${stem}${suffix}`);
     await writeFile(outAbs, Buffer.from(imageBase64, "base64"));
     return { previewPath: relative(root, outAbs).split(sep).join("/") };
+  });
+
+  server.handle(thumbnailsRpc, async ({ workspaceId, path, maxPages }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, relPath } = await resolveWorkspaceFile(root, path);
+    if (!existsSync(absPath)) {
+      throw new Error(`File not found: ${relPath}`);
+    }
+    return worker.call<WorkerThumbnailsResult>("thumbnails", {
+      filePath: absPath,
+      maxPages,
+    });
+  });
+
+  server.handle(pageOpRpc, async ({ workspaceId, path, pageIndex, action }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, relPath } = await resolveWorkspaceFile(root, path);
+    if (!existsSync(absPath)) {
+      throw new Error(`File not found: ${relPath}`);
+    }
+    if (absPath.toLowerCase().endsWith(".svg")) {
+      throw new Error("Page operations are only supported for PDF files (save SVG as PDF first).");
+    }
+    const backup = backupPathFor(absPath);
+    const allSidecar = await readAllSidecarPages(absPath);
+    const hasFreshBackup = existsSync(backup) && allSidecar.isFresh;
+
+    // Apply page operation to the live PDF (creating backup on first edit if needed)
+    const res = await worker.call<WorkerPageOpResult>("page_op", {
+      filePath: absPath,
+      outputPath: absPath,
+      backupPath: backup,
+      pageIndex,
+      action,
+    });
+
+    // If a fresh backup exists (meaning future edits replay from backup), keep backup's page order in sync!
+    if (hasFreshBackup) {
+      await worker.call<WorkerPageOpResult>("page_op", {
+        filePath: backup,
+        outputPath: backup,
+        backupPath: null,
+        pageIndex,
+        action,
+      });
+    }
+
+    // Remap sidecar page indices so existing edits follow moved/inserted/deleted pages!
+    if (allSidecar.isFresh && Object.keys(allSidecar.pages).length > 0) {
+      const remapped = remapPageOperationsMap(allSidecar.pages, pageIndex, action);
+      await writeSidecarOperations(absPath, relPath, res.newPageIndex, remapped[String(res.newPageIndex)] ?? [], remapped);
+    }
+
+    return res;
+  });
+
+  server.handle(listImagesRpc, async ({ workspaceId, query }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const images = await listWorkspaceImages(root, query);
+    return { images };
   });
 
   server.handle(searchFigureAttachmentsRpc, async () => {

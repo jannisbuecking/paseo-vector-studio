@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Image, PanResponder, Platform, Pressable, Text, View } from "react-native";
+import { Image, PanResponder, Platform, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { BBox, EditOperation, RegionCandidate, TextElement } from "../shared/contracts";
+import { computeSmartSnap, type SnapGuideLine } from "./snap-guides";
 import { attachWebHover, attachWebMarquee, localPointInNode, markWebHitbox, setWebCursor } from "./web-gestures";
 
+export type DrawToolKind = "arrow" | "rect" | "line";
+
 export interface SelectionItem {
-  kind: "text" | "region" | "added" | "comment";
+  kind: "text" | "region" | "added" | "comment" | "shape" | "image";
   id: string;
 }
 
@@ -17,6 +20,7 @@ export function selectionKey(item: SelectionItem): string {
 export interface FigureCanvasProps {
   theme: PluginHostProps["theme"];
   imageUri: string;
+  originalImageUri?: string;
   widthPt: number;
   heightPt: number;
   displayWidth: number;
@@ -24,6 +28,8 @@ export interface FigureCanvasProps {
   showOutlines: boolean;
   isTouch?: boolean;
   commentMode?: boolean;
+  drawTool?: DrawToolKind | null;
+  compareMode?: boolean;
   texts: readonly TextElement[];
   regions: readonly RegionCandidate[];
   operations: readonly EditOperation[];
@@ -42,7 +48,8 @@ export interface FigureCanvasProps {
   onMoveItemOrGroup: (item: SelectionItem, dxDeltaPt: number, dyDeltaPt: number) => void;
   onMarqueeSelect: (bbox: BBox) => void;
   onAddTextAt: (xPt: number, yPt: number) => void;
-  onAddCommentAt?: (xPt: number, yPt: number) => void;
+  onAddCommentAt?: (xPt: number, yPt: number, areaBbox?: BBox) => void;
+  onAddShape?: (shapeType: DrawToolKind, x0Pt: number, y0Pt: number, x1Pt: number, y1Pt: number) => void;
 }
 
 interface MarqueeState {
@@ -176,7 +183,7 @@ interface DraggableHitboxProps {
   onTap: (shiftKey: boolean) => void;
   onDoubleTap?: () => void;
   onDragStart: () => void;
-  onDragProgress: (dxPx: number, dyPx: number) => void;
+  onDragProgress: (dxPx: number, dyPx: number, altKey: boolean) => { dxPx: number; dyPx: number };
   onDragEnd: (dxPt: number, dyPt: number) => void;
 }
 
@@ -208,6 +215,7 @@ function DraggableHitbox({
 }: DraggableHitboxProps) {
   const [selfDrag, setSelfDrag] = useState<{ dx: number; dy: number } | null>(null);
   const shiftDownRef = useRef(false);
+  const lastSnappedRef = useRef<{ dxPx: number; dyPx: number }>({ dxPx: 0, dyPx: 0 });
   const lastTapAtRef = useRef(0);
 
   const tapThreshold = isTouch ? 6 : 3;
@@ -247,13 +255,16 @@ function DraggableHitbox({
         onPanResponderGrant: (evt) => {
           const ne = evt.nativeEvent as unknown as { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean };
           shiftDownRef.current = Boolean(ne?.shiftKey || ne?.metaKey || ne?.ctrlKey);
+          lastSnappedRef.current = { dxPx: 0, dyPx: 0 };
           callbacksRef.current.onDragStart();
           setSelfDrag({ dx: 0, dy: 0 });
         },
-        onPanResponderMove: (_, gs) => {
+        onPanResponderMove: (evt, gs) => {
           if (!callbacksRef.current.draggable) return;
-          setSelfDrag({ dx: gs.dx, dy: gs.dy });
-          callbacksRef.current.onDragProgress(gs.dx, gs.dy);
+          const ne = evt.nativeEvent as unknown as { altKey?: boolean };
+          const snapped = callbacksRef.current.onDragProgress(gs.dx, gs.dy, Boolean(ne?.altKey));
+          lastSnappedRef.current = snapped;
+          setSelfDrag({ dx: snapped.dxPx, dy: snapped.dyPx });
         },
         onPanResponderRelease: (_, gs) => {
           setSelfDrag(null);
@@ -278,8 +289,10 @@ function DraggableHitbox({
             end(0, 0);
             return;
           }
-          const dxPt = Math.round((gs.dx / sx) * 10) / 10;
-          const dyPt = Math.round((gs.dy / sy) * 10) / 10;
+          const finalDx = lastSnappedRef.current.dxPx;
+          const finalDy = lastSnappedRef.current.dyPx;
+          const dxPt = Math.round((finalDx / sx) * 10) / 10;
+          const dyPt = Math.round((finalDy / sy) * 10) / 10;
           end(dxPt, dyPt);
         },
         onPanResponderTerminate: () => {
@@ -412,6 +425,7 @@ function PixelCutout({
 export function FigureCanvas({
   theme,
   imageUri,
+  originalImageUri,
   widthPt,
   heightPt,
   displayWidth,
@@ -419,6 +433,8 @@ export function FigureCanvas({
   showOutlines,
   isTouch = Platform.OS !== "web",
   commentMode = false,
+  drawTool = null,
+  compareMode = false,
   texts,
   regions,
   operations,
@@ -438,6 +454,7 @@ export function FigureCanvas({
   onMarqueeSelect,
   onAddTextAt,
   onAddCommentAt,
+  onAddShape,
 }: FigureCanvasProps) {
   const scaleX = displayWidth / Math.max(1, widthPt);
   const scaleY = displayHeight / Math.max(1, heightPt);
@@ -445,6 +462,9 @@ export function FigureCanvas({
   const hitboxDraggingRef = useRef(false);
   const [marquee, setMarquee] = useState<MarqueeState | null>(null);
   const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
+  const [snapGuides, setSnapGuides] = useState<SnapGuideLine[]>([]);
+  const [drawDraft, setDrawDraft] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [compareSplit, setCompareSplit] = useState(0.5);
 
   const selectedKeys = useMemo(() => new Set(selections.map(selectionKey)), [selections]);
 
@@ -471,6 +491,16 @@ export function FigureCanvas({
 
   const commentOps = useMemo(
     () => operations.filter((op): op is Extract<EditOperation, { kind: "comment" }> => op.kind === "comment"),
+    [operations],
+  );
+
+  const addedShapeOps = useMemo(
+    () => operations.filter((op): op is Extract<EditOperation, { kind: "add_shape" }> => op.kind === "add_shape"),
+    [operations],
+  );
+
+  const addedImageOps = useMemo(
+    () => operations.filter((op): op is Extract<EditOperation, { kind: "add_image" }> => op.kind === "add_image"),
     [operations],
   );
 
@@ -517,6 +547,10 @@ export function FigureCanvas({
     onDragActiveChange,
     onZoomFactor,
     commentMode,
+    drawTool,
+    compareMode,
+    onAddCommentAt,
+    onAddShape,
   });
   latestRef.current = {
     scaleX,
@@ -534,6 +568,10 @@ export function FigureCanvas({
     onDragActiveChange,
     onZoomFactor,
     commentMode,
+    drawTool,
+    compareMode,
+    onAddCommentAt,
+    onAddShape,
   };
 
   const handleEmptyCanvasTap = (xPx: number, yPx: number, shiftKey: boolean) => {
@@ -653,10 +691,219 @@ export function FigureCanvas({
   );
 
   const imageSource = useMemo(() => ({ uri: imageUri }), [imageUri]);
+  const originalSource = useMemo(
+    () => (originalImageUri ? { uri: originalImageUri } : null),
+    [originalImageUri],
+  );
 
-  const handleProgress = (item: SelectionItem, dxPx: number, dyPx: number) => {
-    setActiveDrag({ leadItem: item, dxPx, dyPx });
+  // Current bboxes of all elements in PDF pt for Figma-style magnetic smart snap guides
+  const itemBBoxPt = (item: SelectionItem): BBox | null => {
+    if (item.kind === "text") {
+      const t = texts.find((x) => x.id === item.id);
+      if (!t) return null;
+      const op = opById.get(t.id);
+      const dx = op?.kind === "edit_text" ? op.dx : 0;
+      const dy = op?.kind === "edit_text" ? op.dy : 0;
+      return [t.bbox[0] + dx, t.bbox[1] + dy, t.bbox[2] + dx, t.bbox[3] + dy];
+    }
+    if (item.kind === "region") {
+      const r = allRegions.find((x) => x.id === item.id);
+      if (!r) return null;
+      const op = opById.get(r.id);
+      const dx = op?.kind === "move_region" ? op.dx : 0;
+      const dy = op?.kind === "move_region" ? op.dy : 0;
+      const sc = op?.kind === "move_region" && op.scale ? op.scale : 1;
+      const cx = (r.bbox[0] + r.bbox[2]) * 0.5 + dx;
+      const cy = (r.bbox[1] + r.bbox[3]) * 0.5 + dy;
+      const hw = (r.bbox[2] - r.bbox[0]) * 0.5 * sc;
+      const hh = (r.bbox[3] - r.bbox[1]) * 0.5 * sc;
+      return [cx - hw, cy - hh, cx + hw, cy + hh];
+    }
+    if (item.kind === "added") {
+      const op = opById.get(item.id);
+      if (!op || op.kind !== "add_text") return null;
+      const estW = Math.max(20, op.text.length * op.fontSize * 0.58);
+      const estH = op.fontSize * 1.15;
+      const l = op.align === "center" ? op.x - estW * 0.5 : op.align === "right" ? op.x - estW : op.x;
+      return [l, op.y - op.fontSize, l + estW, op.y - op.fontSize + estH];
+    }
+    if (item.kind === "shape") {
+      const op = opById.get(item.id);
+      if (!op || op.kind !== "add_shape") return null;
+      return [Math.min(op.x0, op.x1), Math.min(op.y0, op.y1), Math.max(op.x0, op.x1), Math.max(op.y0, op.y1)];
+    }
+    if (item.kind === "image") {
+      const op = opById.get(item.id);
+      if (!op || op.kind !== "add_image") return null;
+      return [op.x, op.y, op.x + op.width, op.y + op.height];
+    }
+    return null;
   };
+
+  const handleProgress = (item: SelectionItem, dxPx: number, dyPx: number, altKey: boolean): { dxPx: number; dyPx: number } => {
+    let snappedDxPx = dxPx;
+    let snappedDyPx = dyPx;
+
+    if (!altKey && item.kind !== "comment") {
+      const movingBox = itemBBoxPt(item);
+      if (movingBox) {
+        const draggedKey = selectionKey(item);
+        const isGroup = selections.length > 1 && selectedKeys.has(draggedKey);
+        const excluded = isGroup ? selectedKeys : new Set([draggedKey]);
+        const others: BBox[] = [];
+        for (const t of texts) {
+          if (excluded.has(`text:${t.id}`) || opById.get(t.id)?.kind === "delete_text") continue;
+          const b = itemBBoxPt({ kind: "text", id: t.id });
+          if (b) others.push(b);
+        }
+        for (const r of allRegions) {
+          if (r.elementType === "curve" || excluded.has(`region:${r.id}`) || opById.get(r.id)?.kind === "delete_region") continue;
+          const b = itemBBoxPt({ kind: "region", id: r.id });
+          if (b) others.push(b);
+        }
+        for (const op of addedOps) {
+          if (excluded.has(`added:${op.id}`)) continue;
+          const b = itemBBoxPt({ kind: "added", id: op.id });
+          if (b) others.push(b);
+        }
+        for (const op of addedShapeOps) {
+          if (excluded.has(`shape:${op.id}`)) continue;
+          const b = itemBBoxPt({ kind: "shape", id: op.id });
+          if (b) others.push(b);
+        }
+        for (const op of addedImageOps) {
+          if (excluded.has(`image:${op.id}`)) continue;
+          const b = itemBBoxPt({ kind: "image", id: op.id });
+          if (b) others.push(b);
+        }
+        const snapThresholdPt = clamp(5.0 / Math.max(0.5, scaleX), 2.0, 6.0);
+        const snap = computeSmartSnap(movingBox, dxPx / scaleX, dyPx / scaleY, others, widthPt, heightPt, snapThresholdPt);
+        snappedDxPx = snap.snappedDxPt * scaleX;
+        snappedDyPx = snap.snappedDyPt * scaleY;
+        setSnapGuides(snap.guides);
+      } else {
+        setSnapGuides([]);
+      }
+    } else {
+      setSnapGuides([]);
+    }
+
+    setActiveDrag({ leadItem: item, dxPx: snappedDxPx, dyPx: snappedDyPx });
+    return { dxPx: snappedDxPx, dyPx: snappedDyPx };
+  };
+
+  // Overlay responder for Comment Mode (click -> pin, drag -> area comment box) & Vector Draw Tool (arrow / box / line)
+  const drawStartRef = useRef<{ x: number; y: number } | null>(null);
+  const overlayDrawPan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (evt) => {
+          const pt = localPointInNode(canvasNodeRef.current, evt.nativeEvent);
+          const lx = clamp(pt.x, 0, latestRef.current.displayWidth);
+          const ly = clamp(pt.y, 0, latestRef.current.displayHeight);
+          drawStartRef.current = { x: lx, y: ly };
+          latestRef.current.onDragActiveChange?.(true);
+          setDrawDraft({ x0: lx, y0: ly, x1: lx, y1: ly });
+        },
+        onPanResponderMove: (_, gs) => {
+          const start = drawStartRef.current;
+          if (!start) return;
+          const { displayWidth: dw, displayHeight: dh } = latestRef.current;
+          setDrawDraft({
+            x0: start.x,
+            y0: start.y,
+            x1: clamp(start.x + gs.dx, 0, dw),
+            y1: clamp(start.y + gs.dy, 0, dh),
+          });
+        },
+        onPanResponderRelease: (_, gs) => {
+          const start = drawStartRef.current;
+          drawStartRef.current = null;
+          setDrawDraft(null);
+          latestRef.current.onDragActiveChange?.(false);
+          if (!start) return;
+          const {
+            scaleX: sx,
+            scaleY: sy,
+            widthPt: wp,
+            heightPt: hp,
+            displayWidth: dw,
+            displayHeight: dh,
+            commentMode: isCmt,
+            drawTool: tool,
+            onAddCommentAt: addCmt,
+            onAddShape: addShp,
+          } = latestRef.current;
+          const endX = clamp(start.x + gs.dx, 0, dw);
+          const endY = clamp(start.y + gs.dy, 0, dh);
+          const distPx = Math.hypot(endX - start.x, endY - start.y);
+
+          if (isCmt && addCmt) {
+            if (distPx >= 12) {
+              const bx0 = clamp(Math.round((Math.min(start.x, endX) / sx) * 10) / 10, 2, wp - 2);
+              const by0 = clamp(Math.round((Math.min(start.y, endY) / sy) * 10) / 10, 2, hp - 2);
+              const bx1 = clamp(Math.round((Math.max(start.x, endX) / sx) * 10) / 10, 2, wp - 2);
+              const by1 = clamp(Math.round((Math.max(start.y, endY) / sy) * 10) / 10, 2, hp - 2);
+              addCmt(bx0, by0, [bx0, by0, bx1, by1]);
+            } else {
+              const xPt = clamp(Math.round((start.x / sx) * 10) / 10, 4, wp - 4);
+              const yPt = clamp(Math.round((start.y / sy) * 10) / 10, 4, hp - 4);
+              addCmt(xPt, yPt);
+            }
+          } else if (tool && addShp && distPx >= 8) {
+            const x0Pt = clamp(Math.round((start.x / sx) * 10) / 10, 2, wp - 2);
+            const y0Pt = clamp(Math.round((start.y / sy) * 10) / 10, 2, hp - 2);
+            const x1Pt = clamp(Math.round((endX / sx) * 10) / 10, 2, wp - 2);
+            const y1Pt = clamp(Math.round((endY / sy) * 10) / 10, 2, hp - 2);
+            addShp(tool, x0Pt, y0Pt, x1Pt, y1Pt);
+          }
+        },
+        onPanResponderTerminate: () => {
+          drawStartRef.current = null;
+          setDrawDraft(null);
+          latestRef.current.onDragActiveChange?.(false);
+        },
+      }),
+    [],
+  );
+
+  // Before/After split-view slider PanResponder
+  const compareSplitStartRef = useRef(0.5);
+  const compareSplitRef = useRef(compareSplit);
+  compareSplitRef.current = compareSplit;
+  const comparePan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (evt) => {
+          const pt = localPointInNode(canvasNodeRef.current, evt.nativeEvent);
+          const next = clamp(pt.x / Math.max(1, latestRef.current.displayWidth), 0.04, 0.96);
+          compareSplitStartRef.current = next;
+          setCompareSplit(next);
+          latestRef.current.onDragActiveChange?.(true);
+        },
+        onPanResponderMove: (_, gs) => {
+          const next = clamp(
+            compareSplitStartRef.current + gs.dx / Math.max(1, latestRef.current.displayWidth),
+            0.04,
+            0.96,
+          );
+          setCompareSplit(next);
+        },
+        onPanResponderRelease: () => {
+          latestRef.current.onDragActiveChange?.(false);
+        },
+        onPanResponderTerminate: () => {
+          latestRef.current.onDragActiveChange?.(false);
+        },
+      }),
+    [],
+  );
 
   const isItemDragged = (item: SelectionItem): boolean => {
     if (!activeDrag) return false;
@@ -690,7 +937,11 @@ export function FigureCanvas({
     if (!host) return;
     return attachWebMarquee(host, {
       getCanvasNode: () => canvasNodeRef.current,
-      isBlocked: () => hitboxDraggingRef.current || latestRef.current.commentMode,
+      isBlocked: () =>
+        hitboxDraggingRef.current ||
+        latestRef.current.commentMode ||
+        Boolean(latestRef.current.drawTool) ||
+        latestRef.current.compareMode,
       onStart: (x, y) => {
         const { displayWidth: dw, displayHeight: dh, onDragActiveChange: setDragging } = latestRef.current;
         const cx = clamp(x, 0, dw);
@@ -1139,9 +1390,9 @@ export function FigureCanvas({
         </View>
       ))}
 
-      {/* Interactive Hitboxes Layer (automatically passes through while a marquee rectangle is being drawn) */}
+      {/* Interactive Hitboxes Layer (passes through while marquee/comment/draw/compare is active) */}
       <View
-        pointerEvents={marquee !== null ? "none" : "box-none"}
+        pointerEvents={marquee !== null || commentMode || Boolean(drawTool) || compareMode ? "none" : "box-none"}
         style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 20 }}
       >
         {/* Non-text Graphic Elements: Legends, Bars, Shapes, Brackets, Error Bars, Axis Lines, Images, & Selected Curves */}
@@ -1227,10 +1478,11 @@ export function FigureCanvas({
                 setMarquee(null);
                 onDragActiveChange?.(true);
               }}
-              onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
+              onDragProgress={(dxPx, dyPx, altKey) => handleProgress(item, dxPx, dyPx, altKey)}
               onDragEnd={(dxPt, dyPt) => {
                 hitboxDraggingRef.current = false;
                 setActiveDrag(null);
+                  setSnapGuides([]);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
                   onMoveItemOrGroup(item, dxPt, dyPt);
@@ -1379,10 +1631,11 @@ export function FigureCanvas({
                 setMarquee(null);
                 onDragActiveChange?.(true);
               }}
-              onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
+              onDragProgress={(dxPx, dyPx, altKey) => handleProgress(item, dxPx, dyPx, altKey)}
               onDragEnd={(dxPt, dyPt) => {
                 hitboxDraggingRef.current = false;
                 setActiveDrag(null);
+                  setSnapGuides([]);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
                   onMoveItemOrGroup(item, dxPt, dyPt);
@@ -1486,10 +1739,120 @@ export function FigureCanvas({
                 setMarquee(null);
                 onDragActiveChange?.(true);
               }}
-              onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
+              onDragProgress={(dxPx, dyPx, altKey) => handleProgress(item, dxPx, dyPx, altKey)}
               onDragEnd={(dxPt, dyPt) => {
                 hitboxDraggingRef.current = false;
                 setActiveDrag(null);
+                  setSnapGuides([]);
+                onDragActiveChange?.(false);
+                if (dxPt !== 0 || dyPt !== 0) {
+                  onMoveItemOrGroup(item, dxPt, dyPt);
+                }
+              }}
+            />
+          );
+        })}
+
+        {/* Inserted Vector Shapes (Arrows, Boxes, Lines) */}
+        {addedShapeOps.map((op) => {
+          const item: SelectionItem = { kind: "shape", id: op.id };
+          const isSelected = selectedKeys.has(selectionKey(item));
+          const x0 = Math.min(op.x0, op.x1) * scaleX;
+          const y0 = Math.min(op.y0, op.y1) * scaleY;
+          const w = Math.max(isTouch ? 24 : 14, Math.abs(op.x1 - op.x0) * scaleX);
+          const h = Math.max(isTouch ? 24 : 14, Math.abs(op.y1 - op.y0) * scaleY);
+          const pad = 4;
+          const left = x0 - pad;
+          const top = y0 - pad;
+          const width = w + pad * 2;
+          const height = h + pad * 2;
+          const marqueeHit = inMarqueePx(left, top, width, height);
+          const draggedExternally =
+            activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
+          return (
+            <DraggableHitbox
+              key={op.id}
+              left={left}
+              top={top}
+              width={width}
+              height={height}
+              zIndex={isSelected ? 59 : 36}
+              borderWidth={isSelected || marqueeHit ? 2 : 1}
+              borderStyle={isSelected ? "solid" : "dashed"}
+              borderColor={isSelected || marqueeHit ? "#0284c7" : "rgba(2, 132, 199, 0.55)"}
+              backgroundColor={isSelected || marqueeHit ? "rgba(2, 132, 199, 0.12)" : "transparent"}
+              borderRadius={3}
+              draggable
+              isTouch={isTouch}
+              scaleX={scaleX}
+              scaleY={scaleY}
+              externalDragDx={draggedExternally && activeDrag ? activeDrag.dxPx : 0}
+              externalDragDy={draggedExternally && activeDrag ? activeDrag.dyPx : 0}
+              badgeText={isSelected ? op.shapeType : undefined}
+              badgeColor="#0284c7"
+              onTap={(shift) => onSelectItem(item, shift)}
+              onDragStart={() => {
+                hitboxDraggingRef.current = true;
+                setMarquee(null);
+                onDragActiveChange?.(true);
+              }}
+              onDragProgress={(dxPx, dyPx, altKey) => handleProgress(item, dxPx, dyPx, altKey)}
+              onDragEnd={(dxPt, dyPt) => {
+                hitboxDraggingRef.current = false;
+                setActiveDrag(null);
+                setSnapGuides([]);
+                onDragActiveChange?.(false);
+                if (dxPt !== 0 || dyPt !== 0) {
+                  onMoveItemOrGroup(item, dxPt, dyPt);
+                }
+              }}
+            />
+          );
+        })}
+
+        {/* Inserted Workspace Images (PNG/JPG/SVG) */}
+        {addedImageOps.map((op) => {
+          const item: SelectionItem = { kind: "image", id: op.id };
+          const isSelected = selectedKeys.has(selectionKey(item));
+          const left = op.x * scaleX;
+          const top = op.y * scaleY;
+          const width = Math.max(16, op.width * scaleX);
+          const height = Math.max(16, op.height * scaleY);
+          const marqueeHit = inMarqueePx(left, top, width, height);
+          const draggedExternally =
+            activeDrag !== null && selectionKey(activeDrag.leadItem) !== selectionKey(item) && isItemDragged(item);
+          return (
+            <DraggableHitbox
+              key={op.id}
+              left={left}
+              top={top}
+              width={width}
+              height={height}
+              zIndex={isSelected ? 60 : 37}
+              borderWidth={isSelected || marqueeHit ? 2 : 1}
+              borderStyle={isSelected ? "solid" : "dashed"}
+              borderColor={isSelected || marqueeHit ? "#0ea5e9" : "rgba(14, 165, 233, 0.55)"}
+              backgroundColor={isSelected || marqueeHit ? "rgba(14, 165, 233, 0.10)" : "transparent"}
+              borderRadius={3}
+              draggable
+              isTouch={isTouch}
+              scaleX={scaleX}
+              scaleY={scaleY}
+              externalDragDx={draggedExternally && activeDrag ? activeDrag.dxPx : 0}
+              externalDragDy={draggedExternally && activeDrag ? activeDrag.dyPx : 0}
+              badgeText={isSelected ? "image" : undefined}
+              badgeColor="#0ea5e9"
+              onTap={(shift) => onSelectItem(item, shift)}
+              onDragStart={() => {
+                hitboxDraggingRef.current = true;
+                setMarquee(null);
+                onDragActiveChange?.(true);
+              }}
+              onDragProgress={(dxPx, dyPx, altKey) => handleProgress(item, dxPx, dyPx, altKey)}
+              onDragEnd={(dxPt, dyPt) => {
+                hitboxDraggingRef.current = false;
+                setActiveDrag(null);
+                setSnapGuides([]);
                 onDragActiveChange?.(false);
                 if (dxPt !== 0 || dyPt !== 0) {
                   onMoveItemOrGroup(item, dxPt, dyPt);
@@ -1567,10 +1930,11 @@ export function FigureCanvas({
                   setMarquee(null);
                   onDragActiveChange?.(true);
                 }}
-                onDragProgress={(dxPx, dyPx) => handleProgress(item, dxPx, dyPx)}
+                onDragProgress={(dxPx, dyPx, altKey) => handleProgress(item, dxPx, dyPx, altKey)}
                 onDragEnd={(dxPt, dyPt) => {
                   hitboxDraggingRef.current = false;
                   setActiveDrag(null);
+                  setSnapGuides([]);
                   onDragActiveChange?.(false);
                   if (dxPt !== 0 || dyPt !== 0) {
                     onMoveItemOrGroup(item, dxPt, dyPt);
@@ -1651,23 +2015,51 @@ export function FigureCanvas({
         })}
       </View>
 
-      {/* Comment placement click-catcher when Comment Mode is active */}
-      {commentMode && onAddCommentAt && (
-        <Pressable
+      {/* Live Magnetic Smart Snap Alignment Guides (cyan = page center, magenta = element edge/center) */}
+      {snapGuides.map((g, idx) =>
+        g.orientation === "v" ? (
+          <View
+            key={`sg_v_${idx}`}
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: g.posPt * scaleX,
+              top: Math.max(0, g.startPt * scaleY),
+              width: 1,
+              height: Math.max(8, (g.endPt - g.startPt) * scaleY),
+              backgroundColor: g.isPageCenter ? "#06b6d4" : "#ec4899",
+              zIndex: 82,
+            }}
+          />
+        ) : (
+          <View
+            key={`sg_h_${idx}`}
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: Math.max(0, g.startPt * scaleX),
+              top: g.posPt * scaleY,
+              width: Math.max(8, (g.endPt - g.startPt) * scaleX),
+              height: 1,
+              backgroundColor: g.isPageCenter ? "#06b6d4" : "#ec4899",
+              zIndex: 82,
+            }}
+          />
+        ),
+      )}
+
+      {/* Unified Comment Mode (click -> Pin, drag -> Area Comment Box) & Vector Draw Tool (Arrow / Box / Line) */}
+      {((commentMode && onAddCommentAt) || (drawTool && onAddShape)) && (
+        <View
           ref={(node) => setWebCursor(node, "crosshair")}
-          onPress={(e) => {
-            const pt = localPointInNode(canvasNodeRef.current, e.nativeEvent);
-            const xPt = clamp(Math.round((pt.x / scaleX) * 10) / 10, 4, widthPt - 4);
-            const yPt = clamp(Math.round((pt.y / scaleY) * 10) / 10, 4, heightPt - 4);
-            onAddCommentAt(xPt, yPt);
-          }}
+          {...overlayDrawPan.panHandlers}
           style={{
             position: "absolute",
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
-            backgroundColor: "rgba(245, 158, 11, 0.05)",
+            backgroundColor: commentMode ? "rgba(245, 158, 11, 0.05)" : "rgba(2, 132, 199, 0.04)",
             zIndex: 86,
           }}
         >
@@ -1677,17 +2069,153 @@ export function FigureCanvas({
               position: "absolute",
               top: 8,
               alignSelf: "center",
-              backgroundColor: "#d97706",
+              backgroundColor: commentMode ? "#d97706" : "#0284c7",
               paddingHorizontal: 10,
               paddingVertical: 4,
               borderRadius: 999,
             }}
           >
             <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "700" }}>
-              Click anywhere on the PDF to drop an Agent Comment pin (Esc to cancel)
+              {commentMode
+                ? "Click to drop a Comment Pin — or drag a box to highlight an area (Esc to cancel)"
+                : `Drag on the PDF to draw ${drawTool === "arrow" ? "an arrow" : drawTool === "rect" ? "a box" : "a line"} (Esc to cancel)`}
             </Text>
           </View>
-        </Pressable>
+
+          {drawDraft && Math.hypot(drawDraft.x1 - drawDraft.x0, drawDraft.y1 - drawDraft.y0) >= 6 && (
+            commentMode || drawTool === "rect" ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  left: Math.min(drawDraft.x0, drawDraft.x1),
+                  top: Math.min(drawDraft.y0, drawDraft.y1),
+                  width: Math.abs(drawDraft.x1 - drawDraft.x0),
+                  height: Math.abs(drawDraft.y1 - drawDraft.y0),
+                  borderWidth: 2,
+                  borderStyle: commentMode ? "dashed" : "solid",
+                  borderColor: commentMode ? "#f59e0b" : "#0284c7",
+                  backgroundColor: commentMode ? "rgba(245, 158, 11, 0.14)" : "rgba(2, 132, 199, 0.08)",
+                  borderRadius: 3,
+                }}
+              />
+            ) : (
+              (() => {
+                const dx = drawDraft.x1 - drawDraft.x0;
+                const dy = drawDraft.y1 - drawDraft.y0;
+                const len = Math.max(2, Math.hypot(dx, dy));
+                const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+                const midX = (drawDraft.x0 + drawDraft.x1) * 0.5;
+                const midY = (drawDraft.y0 + drawDraft.y1) * 0.5;
+                return (
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: "absolute",
+                      left: midX - len * 0.5,
+                      top: midY - 1.5,
+                      width: len,
+                      height: 3,
+                      backgroundColor: "#0284c7",
+                      borderRadius: 2,
+                      transform: [{ rotate: `${deg}deg` }],
+                    }}
+                  />
+                );
+              })()
+            )
+          )}
+        </View>
+      )}
+
+      {/* Before / After Compare Split-View Slider Overlay */}
+      {compareMode && originalSource && (
+        <View
+          ref={(node) => setWebCursor(node, "ew-resize")}
+          {...comparePan.panHandlers}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 88,
+          }}
+        >
+          {/* Clipped LEFT half = Original untouched PDF */}
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: Math.round(displayWidth * compareSplit),
+              height: displayHeight,
+              overflow: "hidden",
+            }}
+          >
+            <Image source={originalSource} resizeMode="stretch" style={{ width: displayWidth, height: displayHeight }} />
+          </View>
+
+          {/* Vertical divider & handle */}
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: Math.round(displayWidth * compareSplit) - 1,
+              top: 0,
+              width: 2,
+              height: displayHeight,
+              backgroundColor: "#2563eb",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <View
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 13,
+                backgroundColor: "#2563eb",
+                borderWidth: 2,
+                borderColor: "#ffffff",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "800" }}>⇄</Text>
+            </View>
+          </View>
+
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: 10,
+              top: 10,
+              backgroundColor: "rgba(15, 23, 42, 0.78)",
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 4,
+            }}
+          >
+            <Text style={{ color: "#ffffff", fontSize: 10, fontWeight: "700" }}>Original</Text>
+          </View>
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              right: 10,
+              top: 10,
+              backgroundColor: "rgba(37, 99, 235, 0.88)",
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 4,
+            }}
+          >
+            <Text style={{ color: "#ffffff", fontSize: 10, fontWeight: "700" }}>Edited</Text>
+          </View>
+        </View>
       )}
 
       {/* Live Figma-style marquee selection rectangle */}

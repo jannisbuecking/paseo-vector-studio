@@ -68,15 +68,20 @@ export async function sendEditsToAgent(
   agents: SyncAgentsApi,
   agentId: string,
   text: string,
-  imageBase64?: string,
+  imageBase64OrList?: string | string[],
 ): Promise<SyncSendOutcome> {
   const handle = agents.ref(agentId);
   const current = (await handle.refresh())?.agent;
   if (!current || current.archivedAt) return { status: "missing" };
   if (!isReady(current)) return { status: "busy", label: agentStatusLabel(current) };
+  const imgs = Array.isArray(imageBase64OrList)
+    ? imageBase64OrList.filter(Boolean).slice(0, 4).map((data) => ({ data, mimeType: "image/png" }))
+    : imageBase64OrList
+      ? [{ data: imageBase64OrList, mimeType: "image/png" }]
+      : [];
   await handle.send(text, {
     activeTurnBehavior: "steer",
-    ...(imageBase64 ? { images: [{ data: imageBase64, mimeType: "image/png" }] } : {}),
+    ...(imgs.length > 0 ? { images: imgs } : {}),
   });
   return { status: "sent" };
 }

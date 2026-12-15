@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { copyFile, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
-import { editOperationSchema, type EditOperation, type FigureEntry, type SourceMatch } from "../shared/contracts";
+import { editOperationSchema, type EditOperation, type FigureEntry, type PageOpAction, type SourceMatch, type WorkspaceImageEntry } from "../shared/contracts";
 import { backupPathFor, sidecarPathFor } from "./paths";
 
 const SKIP_DIRS = new Set([
@@ -265,4 +265,77 @@ export async function findLikelySourceScripts(root: string, relFigurePath: strin
   await walk(root, 0);
   matches.sort((a, b) => b.score - a.score);
   return matches.slice(0, 6);
+}
+
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg"]);
+
+export async function listWorkspaceImages(root: string, query?: string): Promise<WorkspaceImageEntry[]> {
+  const results: WorkspaceImageEntry[] = [];
+  const q = query?.trim().toLowerCase() ?? "";
+
+  async function walk(dir: string, depth: number): Promise<void> {
+    if (depth > 7 || results.length >= 200) return;
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      if (ent.name.startsWith(".")) continue;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (SKIP_DIRS.has(ent.name)) continue;
+        await walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const ext = extname(ent.name).toLowerCase();
+        if (!IMAGE_EXTS.has(ext)) continue;
+        const rel = relative(root, full).split(sep).join("/");
+        if (q && !rel.toLowerCase().includes(q)) continue;
+        const st = await stat(full).catch(() => null);
+        if (!st || st.size > 25 * 1024 * 1024) continue;
+        const folder = dirname(rel) === "." ? "" : dirname(rel);
+        results.push({
+          path: rel,
+          name: ent.name,
+          folder,
+          ext: ext.slice(1),
+          sizeBytes: st.size,
+        });
+      }
+    }
+  }
+
+  await walk(root, 0);
+  results.sort((a, b) => a.path.localeCompare(b.path));
+  return results.slice(0, 80);
+}
+
+/** Remap page keys in sidecar `.figedit.json` after a page reorder/insert/duplicate/delete so edits follow their pages! */
+export function remapPageOperationsMap(
+  pages: Record<string, EditOperation[]>,
+  pageIndex: number,
+  action: PageOpAction,
+): Record<string, EditOperation[]> {
+  const out: Record<string, EditOperation[]> = {};
+  for (const [k, ops] of Object.entries(pages)) {
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || !ops || ops.length === 0) continue;
+    if (action === "delete") {
+      if (idx === pageIndex) continue;
+      out[String(idx > pageIndex ? idx - 1 : idx)] = ops;
+    } else if (action === "insert_blank") {
+      out[String(idx > pageIndex ? idx + 1 : idx)] = ops;
+    } else if (action === "duplicate") {
+      out[String(idx > pageIndex ? idx + 1 : idx)] = ops;
+    } else if (action === "move_up" && pageIndex > 0) {
+      if (idx === pageIndex) out[String(pageIndex - 1)] = ops;
+      else if (idx === pageIndex - 1) out[String(pageIndex)] = ops;
+      else out[String(idx)] = ops;
+    } else if (action === "move_down") {
+      if (idx === pageIndex) out[String(pageIndex + 1)] = ops;
+      else if (idx === pageIndex + 1) out[String(pageIndex)] = ops;
+      else out[String(idx)] = ops;
+    } else {
+      // rotate_cw / rotate_ccw: edits stay on same index (clear rotated page's coordinate-bound edits)
+      if (idx === pageIndex && (action === "rotate_cw" || action === "rotate_ccw")) continue;
+      out[String(idx)] = ops;
+    }
+  }
+  return out;
 }

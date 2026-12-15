@@ -7,12 +7,16 @@ import { useQuery } from "@tanstack/react-query";
 import {
   findSourcesRpc,
   inspectFigureRpc,
+  listImagesRpc,
+  pageOpRpc,
   previewFigureRpc,
   revertFigureRpc,
   saveFigureRpc,
   savePreviewPngRpc,
+  thumbnailsRpc,
   type BBox,
   type EditOperation,
+  type PageOpAction,
   type RegionCandidate,
   type SourceMatch,
   type TextAlign,
@@ -27,7 +31,8 @@ import {
   type SyncAgentsApi,
   type WorkspaceAgentInfo,
 } from "./agent-sync";
-import { FigureCanvas, selectionKey, type SelectionItem } from "./canvas";
+import { FigureCanvas, selectionKey, type DrawToolKind, type SelectionItem } from "./canvas";
+import { PageStrip } from "./page-strip";
 import {
   attachKeyboardShortcuts,
   attachTrackpadGestures,
@@ -461,6 +466,9 @@ export function FigureEditorView({
   const revertRpc = useRpc(revertFigureRpc);
   const findSources = useRpc(findSourcesRpc);
   const savePreviewPng = useRpc(savePreviewPngRpc);
+  const fetchThumbnails = useRpc(thumbnailsRpc);
+  const runPageOp = useRpc(pageOpRpc);
+  const fetchWorkspaceImages = useRpc(listImagesRpc);
 
   const [pageIndex, setPageIndex] = useState(0);
   const [zoom, setZoom] = useState(1.0);
@@ -476,6 +484,12 @@ export function FigureEditorView({
   const [sidebarOpen, setSidebarOpen] = useState(() => !layout.compact && winWidth >= 900);
   const [sidebarWidth, setSidebarWidth] = useState(320);
   const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [pagesOpen, setPagesOpen] = useState(false);
+  const [pageOpBusy, setPageOpBusy] = useState(false);
+  const [drawTool, setDrawTool] = useState<DrawToolKind | null>(null);
+  const [compareMode, setCompareMode] = useState(false);
+  const [insertModalOpen, setInsertModalOpen] = useState(false);
+  const [imageSearch, setImageSearch] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
   const addSeqRef = useRef(0);
 
@@ -582,6 +596,42 @@ export function FigureEditorView({
   });
 
   const fig = inspectQuery.data;
+  const isSvg = path.toLowerCase().endsWith(".svg");
+
+  const thumbnailsQuery = useQuery({
+    queryKey: ["fig-editor.thumbs", workspaceId, path, fig?.sourceMtimeMs ?? 0, fig?.pageCount ?? 0],
+    queryFn: () => fetchThumbnails({ workspaceId, path, maxPages: 40 }),
+    enabled: pagesOpen && Boolean(fig),
+    staleTime: 5_000,
+  });
+
+  const imagesQuery = useQuery({
+    queryKey: ["fig-editor.images", workspaceId, imageSearch],
+    queryFn: () => fetchWorkspaceImages({ workspaceId, query: imageSearch }),
+    enabled: insertModalOpen,
+    staleTime: 5_000,
+  });
+
+  const handlePageOp = useCallback(
+    async (targetPageIdx: number, action: PageOpAction) => {
+      if (pageOpBusy) return;
+      setPageOpBusy(true);
+      try {
+        const res = await runPageOp({ workspaceId, path, pageIndex: targetPageIdx, action });
+        loadedKeyRef.current = "";
+        loadedFileKeyRef.current = "";
+        setPageIndex(res.newPageIndex);
+        toast.show(`Page updated (${res.pageCount} page${res.pageCount === 1 ? "" : "s"}).`, { variant: "success" });
+        await inspectQuery.refetch();
+        void thumbnailsQuery.refetch();
+      } catch (err) {
+        toast.error(`Page action failed: ${errorMessage(err)}`);
+      } finally {
+        setPageOpBusy(false);
+      }
+    },
+    [pageOpBusy, runPageOp, workspaceId, path, toast, inspectQuery, thumbnailsQuery],
+  );
 
   // Reset operations when switching file or when PDF regenerates on disk; preserve unsaved edits across pages!
   const loadedKeyRef = useRef<string>("");
@@ -1155,23 +1205,62 @@ export function FigureEditorView({
     });
   }, [fig, path, operations, allPagesBundles, detectedSources, extraNote]);
 
-  // Render preview PNG for agent (burns numbered amber comment pins into the PNG when comments exist!)
-  const renderAgentPreviewBase64 = async (): Promise<string | undefined> => {
-    if (!fig) return undefined;
-    const hasCommentsOnPage = operations.some((op) => op.kind === "comment");
-    if (!hasCommentsOnPage && previewBase64) return previewBase64;
-    if (operations.length > 0) {
-      const res = await previewRpc({
-        workspaceId,
-        path,
-        pageIndex: fig.pageIndex,
-        dpi: 160,
-        operations,
-        showCommentPins: hasCommentsOnPage,
-      });
-      return res.imageBase64;
+  // Render target preview PNG(s) for ALL edited pages (burns numbered amber comment pins when present!)
+  const renderMultiPageAgentPreviews = async (): Promise<{
+    bundlesWithPreviews: PageEditsBundle[];
+    primaryPreviewPath?: string;
+    imagesBase64: string[];
+  }> => {
+    if (!fig) return { bundlesWithPreviews: allPagesBundles, imagesBase64: [] };
+    if (!attachImage) return { bundlesWithPreviews: allPagesBundles, imagesBase64: [] };
+
+    const isMulti = allPagesBundles.length > 1;
+    const bundlesWithPreviews: PageEditsBundle[] = [];
+    const imagesBase64: string[] = [];
+    let primaryPreviewPath: string | undefined;
+
+    for (let i = 0; i < allPagesBundles.length; i++) {
+      const b = allPagesBundles[i];
+      if (i >= 6) {
+        bundlesWithPreviews.push(b);
+        continue;
+      }
+      const hasComments = b.operations.some((op) => op.kind === "comment");
+      let imgB64: string | undefined;
+      if (b.pageIndex === fig.pageIndex && !hasComments && previewBase64) {
+        imgB64 = previewBase64;
+      } else {
+        const res = await previewRpc({
+          workspaceId,
+          path,
+          pageIndex: b.pageIndex,
+          dpi: isMulti ? 135 : 160,
+          operations: [...b.operations],
+          showCommentPins: hasComments,
+        });
+        imgB64 = res.imageBase64;
+      }
+
+      if (imgB64) {
+        imagesBase64.push(imgB64);
+        const savedPrev = await savePreviewPng({
+          workspaceId,
+          path,
+          imageBase64: imgB64,
+          ...(isMulti ? { pageNumber: b.pageIndex + 1 } : {}),
+        });
+        if (!primaryPreviewPath) primaryPreviewPath = savedPrev.previewPath;
+        bundlesWithPreviews.push({ ...b, previewImagePath: savedPrev.previewPath });
+      } else {
+        bundlesWithPreviews.push(b);
+      }
     }
-    return previewBase64 ?? undefined;
+
+    return {
+      bundlesWithPreviews,
+      primaryPreviewPath: isMulti ? undefined : primaryPreviewPath,
+      imagesBase64,
+    };
   };
 
   // Attach edits to the currently open chat draft WITHOUT sending!
@@ -1183,14 +1272,7 @@ export function FigureEditorView({
     }
     setAttachingDraft(true);
     try {
-      let previewImagePath: string | undefined;
-      if (attachImage) {
-        const imgB64 = await renderAgentPreviewBase64();
-        if (imgB64) {
-          const savedPrev = await savePreviewPng({ workspaceId, path, imageBase64: imgB64 });
-          previewImagePath = savedPrev.previewPath;
-        }
-      }
+      const { bundlesWithPreviews, primaryPreviewPath, imagesBase64 } = await renderMultiPageAgentPreviews();
 
       const fullPrompt = buildAgentSyncPrompt({
         figurePath: path,
@@ -1199,23 +1281,24 @@ export function FigureEditorView({
         widthPt: fig.widthPt,
         heightPt: fig.heightPt,
         operations,
-        pages: allPagesBundles,
+        pages: bundlesWithPreviews,
         sources: detectedSources,
         extraNote,
-        previewImagePath,
+        previewImagePath: primaryPreviewPath,
       });
 
       if (mode === "attachment") {
         const fileName = basenameOf(path);
         const itemId = `figedit:${path}:${Date.now()}`;
-        const pageSuffix = allPagesBundles.length > 1 ? ` across ${allPagesBundles.length} pages` : "";
+        const pageSuffix = bundlesWithPreviews.length > 1 ? ` across ${bundlesWithPreviews.length} pages` : "";
+        const pngSuffix = imagesBase64.length > 1 ? ` + ${imagesBase64.length} preview PNGs` : imagesBase64.length === 1 ? " + preview PNG" : "";
         targetComposer.addAttachment({
           sourceId: FIGURE_ATTACHMENT_SOURCE_ID,
           item: {
             id: itemId,
             identifier: `${fileName} (${totalEditCount} items)`,
             title: `PDF Edits: ${fileName}`,
-            subtitle: `${totalEditCount} edit${totalEditCount === 1 ? "" : "s"}${pageSuffix}${previewImagePath ? " + preview PNG" : ""}`,
+            subtitle: `${totalEditCount} edit${totalEditCount === 1 ? "" : "s"}${pageSuffix}${pngSuffix}`,
             url: `https://paseo.local/pdf-editor/${encodeURIComponent(path)}`,
             text: fullPrompt,
             resourceType: "figure_edits",
@@ -1240,12 +1323,24 @@ export function FigureEditorView({
     if (!selectedAgent || !fig || sendingToAgent) return;
     setSendingToAgent(true);
     try {
-      const imgB64 = attachImage ? await renderAgentPreviewBase64() : undefined;
+      const { bundlesWithPreviews, primaryPreviewPath, imagesBase64 } = await renderMultiPageAgentPreviews();
+      const fullPrompt = buildAgentSyncPrompt({
+        figurePath: path,
+        pageIndex: fig.pageIndex,
+        pageCount: fig.pageCount,
+        widthPt: fig.widthPt,
+        heightPt: fig.heightPt,
+        operations,
+        pages: bundlesWithPreviews,
+        sources: detectedSources,
+        extraNote,
+        previewImagePath: primaryPreviewPath,
+      });
       const outcome = await sendEditsToAgent(
         paseo.agents as unknown as SyncAgentsApi,
         selectedAgent.id,
-        syncPromptText,
-        imgB64,
+        fullPrompt,
+        imagesBase64,
       );
       if (outcome.status === "sent") {
         toast.show(`Sent ${totalEditCount} PDF edit/comment item(s) to ${selectedAgent.title || selectedAgent.provider}.`, {
@@ -1331,6 +1426,77 @@ export function FigureEditorView({
           null
         : null,
     [selection, operations],
+  );
+
+  const selectedShapeOp = useMemo(
+    () =>
+      selection?.kind === "shape"
+        ? operations.find((op): op is Extract<EditOperation, { kind: "add_shape" }> => op.kind === "add_shape" && op.id === selection.id) ??
+          null
+        : null,
+    [selection, operations],
+  );
+
+  const selectedImageOp = useMemo(
+    () =>
+      selection?.kind === "image"
+        ? operations.find((op): op is Extract<EditOperation, { kind: "add_image" }> => op.kind === "add_image" && op.id === selection.id) ??
+          null
+        : null,
+    [selection, operations],
+  );
+
+  const handleAddShape = useCallback(
+    (shapeType: DrawToolKind, x0Pt: number, y0Pt: number, x1Pt: number, y1Pt: number) => {
+      const id = `shp_${Date.now().toString(36)}_${++addSeqRef.current}`;
+      commitOps((prev) => [
+        ...prev,
+        {
+          kind: "add_shape",
+          id,
+          shapeType,
+          x0: x0Pt,
+          y0: y0Pt,
+          x1: x1Pt,
+          y1: y1Pt,
+          strokeColor: "#2563eb",
+          fillColor: shapeType === "rect" ? null : null,
+          strokeWidth: 1.8,
+        },
+      ]);
+      setDrawTool(null);
+      setSelections([{ kind: "shape", id }]);
+      setInspectorTab("selected");
+    },
+    [commitOps],
+  );
+
+  const handleInsertWorkspaceImage = useCallback(
+    (imagePath: string) => {
+      if (!fig) return;
+      const id = `img_${Date.now().toString(36)}_${++addSeqRef.current}`;
+      const w = Math.round(Math.min(180, fig.widthPt * 0.34));
+      const h = Math.round(Math.min(140, fig.heightPt * 0.34));
+      const x = Math.round((fig.widthPt - w) * 0.5);
+      const y = Math.round((fig.heightPt - h) * 0.5);
+      commitOps((prev) => [
+        ...prev,
+        {
+          kind: "add_image",
+          id,
+          imagePath,
+          x,
+          y,
+          width: w,
+          height: h,
+        },
+      ]);
+      setInsertModalOpen(false);
+      setSelections([{ kind: "image", id }]);
+      setInspectorTab("selected");
+      toast.show(`Inserted ${basenameOf(imagePath)} — drag to position or scale in Inspector.`, { variant: "success" });
+    },
+    [fig, commitOps, toast],
   );
 
   // Drop a numbered Agent Comment pin at (xPt, yPt), auto-detecting any element under the pin
@@ -1503,6 +1669,14 @@ export function FigureEditorView({
           const item: SelectionItem = { kind: "added", id: op.id };
           const cur = currentBBoxOf(item, groupCtx);
           if (cur && intersects(cur)) hits.push(item);
+        } else if (op.kind === "add_shape") {
+          const item: SelectionItem = { kind: "shape", id: op.id };
+          const cur = currentBBoxOf(item, groupCtx);
+          if (cur && intersects(cur)) hits.push(item);
+        } else if (op.kind === "add_image") {
+          const item: SelectionItem = { kind: "image", id: op.id };
+          const cur = currentBBoxOf(item, groupCtx);
+          if (cur && intersects(cur)) hits.push(item);
         }
       }
       for (const r of allRegions) {
@@ -1579,6 +1753,8 @@ export function FigureEditorView({
     selections,
     inlineEditTarget,
     commentMode,
+    drawTool,
+    compareMode,
     canUndo: undoStack.length > 0,
     canRedo: redoStack.length > 0,
     handleUndo,
@@ -1593,6 +1769,8 @@ export function FigureEditorView({
     selections,
     inlineEditTarget,
     commentMode,
+    drawTool,
+    compareMode,
     canUndo: undoStack.length > 0,
     canRedo: redoStack.length > 0,
     handleUndo,
@@ -1608,7 +1786,7 @@ export function FigureEditorView({
     return attachKeyboardShortcuts({
       hasSelection: () => kbRef.current.selections.length > 0,
       isInlineEditing: () => kbRef.current.inlineEditTarget !== null,
-      isCommentMode: () => kbRef.current.commentMode,
+      isCommentMode: () => kbRef.current.commentMode || Boolean(kbRef.current.drawTool) || kbRef.current.compareMode,
       canUndo: () => kbRef.current.canUndo,
       canRedo: () => kbRef.current.canRedo,
       onUndo: () => kbRef.current.handleUndo(),
@@ -1618,11 +1796,17 @@ export function FigureEditorView({
       onZoomIn: () => setZoom((z) => Math.min(3.5, Math.round((z + 0.25) * 100) / 100)),
       onZoomOut: () => setZoom((z) => Math.max(0.4, Math.round((z - 0.25) * 100) / 100)),
       onZoomReset: () => setZoom(1.0),
-      onToggleComment: () => kbRef.current.handleToggleCommentMode(),
+      onToggleComment: () => {
+        setDrawTool(null);
+        setCompareMode(false);
+        kbRef.current.handleToggleCommentMode();
+      },
       onNudge: (dx, dy) => kbRef.current.handleGroupNudge(dx, dy),
       onDelete: () => kbRef.current.handleGroupDelete(),
       onEscape: () => {
         setCommentMode(false);
+        setDrawTool(null);
+        setCompareMode(false);
         setInlineEditTarget(null);
         setSelections([]);
         setLastMarqueeBbox(null);
@@ -1674,8 +1858,11 @@ export function FigureEditorView({
   const isWide = !layout.compact && winWidth >= 900;
   const isCompact = layout.compact || winWidth < 600;
   const isTouch = platformInfo.isTouchDevice || isCompact;
-  const sidebarReserve = isWide && sidebarOpen ? sidebarWidth + 90 : 60;
-  const baseCanvasWidth = isWide ? Math.min(960, Math.max(360, winWidth - sidebarReserve)) : Math.max(260, winWidth - 28);
+  const pagesReserve = pagesOpen ? 148 : 0;
+  const sidebarReserve = (isWide && sidebarOpen ? sidebarWidth + 90 : 60) + pagesReserve;
+  const baseCanvasWidth = isWide
+    ? Math.min(960, Math.max(320, winWidth - sidebarReserve))
+    : Math.max(220, winWidth - 28 - pagesReserve);
   const displayWidth = Math.round(baseCanvasWidth * zoom);
   const displayHeight = fig ? Math.round(displayWidth * (fig.heightPt / Math.max(1, fig.widthPt))) : 400;
 
@@ -1836,15 +2023,23 @@ export function FigureEditorView({
               </ToolbarIconBtn>
             </View>
 
-            {/* Comment Pin, Undo/Redo, Reload, Save & Save As, Sync to Agent, Help */}
+            {/* Pages Strip, Comment Pin, Insert, Compare, Undo/Redo, Reload, Save & Save As, Sync to Agent, Help */}
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: isCompact ? 4 : 6 }}>
+              <ToolbarIconBtn
+                tooltip={pagesOpen ? "Hide Pages" : `Pages (${fig.pageCount})`}
+                style={[pill(pagesOpen), { paddingHorizontal: 7 }]}
+                theme={theme}
+                onPress={() => setPagesOpen((v) => !v)}
+              >
+                <Icon name="Layers" size={14} color={pagesOpen ? theme.colors.accentForeground : theme.colors.foreground} />
+              </ToolbarIconBtn>
               <ToolbarIconBtn
                 tooltip={
                   commentMode
                     ? "Cancel comment placement (Esc)"
                     : selections.length > 0 && selections[0].kind !== "comment"
                       ? formatShortcutLabel("Comment on selection for Agent", "C", "C")
-                      : formatShortcutLabel("Add Agent Comment pin", "C", "C")
+                      : formatShortcutLabel("Add Agent Comment pin or area box", "C", "C")
                 }
                 style={[
                   pill(false),
@@ -1855,9 +2050,45 @@ export function FigureEditorView({
                   },
                 ]}
                 theme={theme}
-                onPress={handleToggleCommentMode}
+                onPress={() => {
+                  setDrawTool(null);
+                  setCompareMode(false);
+                  handleToggleCommentMode();
+                }}
               >
                 <Icon name="MessageSquarePlus" size={15} color={commentMode ? "#d97706" : theme.colors.foreground} />
+              </ToolbarIconBtn>
+              <ToolbarIconBtn
+                tooltip={drawTool ? `Drawing ${drawTool} (Esc to cancel)` : "Insert Arrow, Box, Line, or Image"}
+                style={[
+                  pill(Boolean(drawTool)),
+                  { paddingHorizontal: 7 },
+                ]}
+                theme={theme}
+                onPress={() => {
+                  if (drawTool) {
+                    setDrawTool(null);
+                  } else {
+                    setCommentMode(false);
+                    setCompareMode(false);
+                    setInsertModalOpen(true);
+                  }
+                }}
+              >
+                <Icon name="PlusSquare" size={15} color={drawTool ? theme.colors.accentForeground : theme.colors.foreground} />
+              </ToolbarIconBtn>
+              <ToolbarIconBtn
+                tooltip={compareMode ? "Exit Before / After compare (Esc)" : "Compare Original vs. Edited"}
+                disabled={operations.length === 0}
+                style={[pill(compareMode), { paddingHorizontal: 7, opacity: operations.length > 0 ? 1 : 0.35 }]}
+                theme={theme}
+                onPress={() => {
+                  setCommentMode(false);
+                  setDrawTool(null);
+                  setCompareMode((v) => !v);
+                }}
+              >
+                <Icon name="Columns2" size={15} color={compareMode ? theme.colors.accentForeground : theme.colors.foreground} />
               </ToolbarIconBtn>
               <ToolbarIconBtn
                 tooltip={formatShortcutLabel("Undo", "⌘Z", "Ctrl+Z")}
@@ -1938,59 +2169,42 @@ export function FigureEditorView({
           </View>
         </View>
 
-        {/* Canvas Area: single native 2D scrollable viewport on web */}
-        <View ref={setCanvasViewportNode} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-          {Platform.OS === "web" ? (
-            <View
-              style={{
-                padding: isCompact ? 10 : 16,
-                minWidth: displayWidth + (isCompact ? 20 : 32),
-                minHeight: displayHeight + (isCompact ? 20 : 32),
-                alignItems: "center",
-                justifyContent: "center",
+        {/* Body Row: optional collapsible Page Thumbnail Strip + Canvas Viewport */}
+        <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+          {pagesOpen && (
+            <PageStrip
+              theme={theme}
+              thumbnails={thumbnailsQuery.data?.thumbnails ?? []}
+              loading={thumbnailsQuery.isPending}
+              busy={pageOpBusy}
+              pageCount={fig.pageCount}
+              activePageIndex={fig.pageIndex}
+              editCountByPage={Object.fromEntries(allPagesBundles.map((b) => [b.pageIndex, b.operations.length]))}
+              isSvg={isSvg}
+              onSelectPage={(idx) => {
+                setCompareMode(false);
+                setPageIndex(idx);
               }}
-            >
-              <FigureCanvas
-                theme={theme}
-                imageUri={activeImageUri}
-                widthPt={fig.widthPt}
-                heightPt={fig.heightPt}
-                displayWidth={displayWidth}
-                displayHeight={displayHeight}
-                showOutlines={false}
-                isTouch={isTouch}
-                commentMode={commentMode}
-                texts={fig.texts}
-                regions={allRegions}
-                operations={operations}
-                renderedOperations={renderedOperations}
-                selections={selections}
-                inlineEditTarget={inlineEditTarget}
-                viewportNode={canvasViewportNode}
-                previewPending={previewPending}
-                onDragActiveChange={setCanvasDragging}
-                onZoomFactor={handleZoomFactor}
-                onSelectItem={handleSelectItem}
-                onStartInlineEdit={handleStartInlineEdit}
-                onInlineTextChange={handleInlineTextChange}
-                onFinishInlineEdit={() => setInlineEditTarget(null)}
-                onClearSelection={() => {
-                  setInlineEditTarget(null);
-                  setSelections([]);
-                  setLastMarqueeBbox(null);
+              onPageOp={(idx, action) => void handlePageOp(idx, action)}
+            />
+          )}
+
+          {/* Canvas Area: single native 2D scrollable viewport on web */}
+          <View ref={setCanvasViewportNode} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+            {Platform.OS === "web" ? (
+              <View
+                style={{
+                  padding: isCompact ? 10 : 16,
+                  minWidth: displayWidth + (isCompact ? 20 : 32),
+                  minHeight: displayHeight + (isCompact ? 20 : 32),
+                  alignItems: "center",
+                  justifyContent: "center",
                 }}
-                onMoveItemOrGroup={handleMoveItemOrGroup}
-                onMarqueeSelect={handleMarqueeSelect}
-                onAddTextAt={handleAddTextAt}
-                onAddCommentAt={handleAddCommentAt}
-              />
-            </View>
-          ) : (
-            <ScrollView style={{ flex: 1 }} scrollEnabled={!canvasDragging} contentContainerStyle={{ padding: 12, alignItems: "center" }}>
-              <ScrollView horizontal scrollEnabled={!canvasDragging} contentContainerStyle={{ alignItems: "center" }}>
+              >
                 <FigureCanvas
                   theme={theme}
                   imageUri={activeImageUri}
+                  originalImageUri={fig.imageDataUri}
                   widthPt={fig.widthPt}
                   heightPt={fig.heightPt}
                   displayWidth={displayWidth}
@@ -1998,12 +2212,15 @@ export function FigureEditorView({
                   showOutlines={false}
                   isTouch={isTouch}
                   commentMode={commentMode}
+                  drawTool={drawTool}
+                  compareMode={compareMode}
                   texts={fig.texts}
                   regions={allRegions}
                   operations={operations}
                   renderedOperations={renderedOperations}
                   selections={selections}
                   inlineEditTarget={inlineEditTarget}
+                  viewportNode={canvasViewportNode}
                   previewPending={previewPending}
                   onDragActiveChange={setCanvasDragging}
                   onZoomFactor={handleZoomFactor}
@@ -2020,10 +2237,53 @@ export function FigureEditorView({
                   onMarqueeSelect={handleMarqueeSelect}
                   onAddTextAt={handleAddTextAt}
                   onAddCommentAt={handleAddCommentAt}
+                  onAddShape={handleAddShape}
                 />
+              </View>
+            ) : (
+              <ScrollView style={{ flex: 1 }} scrollEnabled={!canvasDragging} contentContainerStyle={{ padding: 12, alignItems: "center" }}>
+                <ScrollView horizontal scrollEnabled={!canvasDragging} contentContainerStyle={{ alignItems: "center" }}>
+                  <FigureCanvas
+                    theme={theme}
+                    imageUri={activeImageUri}
+                    originalImageUri={fig.imageDataUri}
+                    widthPt={fig.widthPt}
+                    heightPt={fig.heightPt}
+                    displayWidth={displayWidth}
+                    displayHeight={displayHeight}
+                    showOutlines={false}
+                    isTouch={isTouch}
+                    commentMode={commentMode}
+                    drawTool={drawTool}
+                    compareMode={compareMode}
+                    texts={fig.texts}
+                    regions={allRegions}
+                    operations={operations}
+                    renderedOperations={renderedOperations}
+                    selections={selections}
+                    inlineEditTarget={inlineEditTarget}
+                    previewPending={previewPending}
+                    onDragActiveChange={setCanvasDragging}
+                    onZoomFactor={handleZoomFactor}
+                    onSelectItem={handleSelectItem}
+                    onStartInlineEdit={handleStartInlineEdit}
+                    onInlineTextChange={handleInlineTextChange}
+                    onFinishInlineEdit={() => setInlineEditTarget(null)}
+                    onClearSelection={() => {
+                      setInlineEditTarget(null);
+                      setSelections([]);
+                      setLastMarqueeBbox(null);
+                    }}
+                    onMoveItemOrGroup={handleMoveItemOrGroup}
+                    onMarqueeSelect={handleMarqueeSelect}
+                    onAddTextAt={handleAddTextAt}
+                    onAddCommentAt={handleAddCommentAt}
+                    onAddShape={handleAddShape}
+                  />
+                </ScrollView>
               </ScrollView>
-            </ScrollView>
-          )}
+            )}
+          </View>
         </View>
 
         {/* Compact Mobile Quick-Action Bar when Inspector drawer is collapsed and an element is selected */}
@@ -2052,7 +2312,11 @@ export function FigureEditorView({
                       ? `"${selectedAddedOp.text}"`
                       : selectedCommentOp
                         ? `Comment: "${selectedCommentOp.text || "New comment"}"`
-                        : "Selected"}
+                        : selectedShapeOp
+                          ? `Inserted ${selectedShapeOp.shapeType}`
+                          : selectedImageOp
+                            ? `Image: ${basenameOf(selectedImageOp.imagePath)}`
+                            : "Selected"}
             </Text>
             <View style={{ flexDirection: "row", gap: 6 }}>
               <Pressable
@@ -2767,6 +3031,156 @@ export function FigureEditorView({
                       Agent comment pins are never printed into saved PDFs. They appear as numbered pins on the preview sent via Sync to Agent.
                     </Text>
                   </View>
+                ) : selectedShapeOp ? (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                        Inserted {selectedShapeOp.shapeType === "arrow" ? "Arrow" : selectedShapeOp.shapeType === "rect" ? "Box" : "Line"}
+                      </Text>
+                      <Pressable
+                        style={pill(false, "danger")}
+                        onPress={() => {
+                          removeOpById(selectedShapeOp.id);
+                          setSelections([]);
+                        }}
+                      >
+                        <Text style={pillText(false, "danger")}>Remove</Text>
+                      </Pressable>
+                    </View>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Stroke width</Text>
+                      <NumericBox
+                        value={selectedShapeOp.strokeWidth}
+                        min={0.5}
+                        max={12}
+                        decimals={1}
+                        unit="pt"
+                        theme={theme}
+                        onCommit={(w) =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_shape" && op.id === selectedShapeOp.id ? { ...op, strokeWidth: w } : op,
+                            ),
+                          )
+                        }
+                      />
+                    </View>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Stroke color</Text>
+                    <ColorPickerRow
+                      activeColor={selectedShapeOp.strokeColor}
+                      documentColors={documentColors}
+                      customColors={customColors}
+                      onAddCustomColor={addCustomColor}
+                      theme={theme}
+                      onSelect={(hex) =>
+                        commitOps((prev) =>
+                          prev.map((op) =>
+                            op.kind === "add_shape" && op.id === selectedShapeOp.id ? { ...op, strokeColor: hex } : op,
+                          ),
+                        )
+                      }
+                    />
+                    {selectedShapeOp.shapeType === "rect" && (
+                      <>
+                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Fill color</Text>
+                          {selectedShapeOp.fillColor && (
+                            <Pressable
+                              style={pill(false)}
+                              onPress={() =>
+                                commitOps((prev) =>
+                                  prev.map((op) =>
+                                    op.kind === "add_shape" && op.id === selectedShapeOp.id ? { ...op, fillColor: null } : op,
+                                  ),
+                                )
+                              }
+                            >
+                              <Text style={pillText(false)}>No fill</Text>
+                            </Pressable>
+                          )}
+                        </View>
+                        <ColorPickerRow
+                          activeColor={selectedShapeOp.fillColor ?? "#ffffff"}
+                          documentColors={documentColors}
+                          customColors={customColors}
+                          onAddCustomColor={addCustomColor}
+                          theme={theme}
+                          onSelect={(hex) =>
+                            commitOps((prev) =>
+                              prev.map((op) =>
+                                op.kind === "add_shape" && op.id === selectedShapeOp.id ? { ...op, fillColor: hex } : op,
+                              ),
+                            )
+                          }
+                        />
+                      </>
+                    )}
+                  </View>
+                ) : selectedImageOp ? (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", flex: 1 }}>
+                        Image: {basenameOf(selectedImageOp.imagePath)}
+                      </Text>
+                      <Pressable
+                        style={pill(false, "danger")}
+                        onPress={() => {
+                          removeOpById(selectedImageOp.id);
+                          setSelections([]);
+                        }}
+                      >
+                        <Text style={pillText(false, "danger")}>Remove</Text>
+                      </Pressable>
+                    </View>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Size:</Text>
+                      <Pressable
+                        style={pill(false)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_image" && op.id === selectedImageOp.id
+                                ? { ...op, width: Math.max(16, Math.round(op.width * 0.85)), height: Math.max(16, Math.round(op.height * 0.85)) }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(false)}>−15%</Text>
+                      </Pressable>
+                      <NumericBox
+                        value={selectedImageOp.width}
+                        min={16}
+                        max={2000}
+                        decimals={0}
+                        unit="pt"
+                        theme={theme}
+                        onCommit={(nextW) =>
+                          commitOps((prev) =>
+                            prev.map((op) => {
+                              if (op.kind !== "add_image" || op.id !== selectedImageOp.id) return op;
+                              const ratio = op.height / Math.max(1, op.width);
+                              return { ...op, width: nextW, height: Math.max(16, Math.round(nextW * ratio)) };
+                            }),
+                          )
+                        }
+                      />
+                      <Pressable
+                        style={pill(false)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_image" && op.id === selectedImageOp.id
+                                ? { ...op, width: Math.round(op.width * 1.15), height: Math.round(op.height * 1.15) }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(false)}>+15%</Text>
+                      </Pressable>
+                    </View>
+                  </View>
                 ) : (
                   <View style={{ gap: 10 }}>
                     <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Quick Guide</Text>
@@ -3179,7 +3593,9 @@ export function FigureEditorView({
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
                 • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap any text</Text> to edit it directly on the figure (Enter to finish, Shift+Enter for a new line, Esc to close).{"\n"}
                 • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap empty space</Text> anywhere on the PDF to add and type a new label right in place.{"\n"}
-                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it live.
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it live with magnetic <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Smart Snap Guides</Text> (hold Alt/Option while dragging to bypass snap).{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Insert (+)</Text>: draw crisp vector arrows, boxes, and lines directly on the PDF or insert workspace PNG/JPG/SVG images.{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Pages & Compare</Text>: open the Page Strip to reorder, rotate, duplicate, insert, or delete pages; toggle Before/After Compare to slide between original and edited views.
               </Text>
 
               <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", marginTop: 4 }}>Multi-Select & Alignment</Text>
@@ -3207,6 +3623,117 @@ export function FigureEditorView({
               </Text>
             </View>
           </ScrollView>
+        </Modal.Content>
+      </Modal>
+
+      {/* Insert Vector Shapes & Workspace Images Modal */}
+      <Modal
+        title="Insert into PDF"
+        icon={<Icon name="PlusSquare" size={16} color={theme.colors.accent} />}
+        open={insertModalOpen}
+        onOpenChange={setInsertModalOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>
+                Draw Vector Primitive (click & drag on PDF)
+              </Text>
+              <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+                <Pressable
+                  style={[pill(false), { flexDirection: "row", alignItems: "center", gap: 6 }]}
+                  onPress={() => {
+                    setInsertModalOpen(false);
+                    setDrawTool("arrow");
+                  }}
+                >
+                  <Icon name="ArrowUpRight" size={14} color={theme.colors.foreground} />
+                  <Text style={pillText(false)}>Draw Arrow</Text>
+                </Pressable>
+                <Pressable
+                  style={[pill(false), { flexDirection: "row", alignItems: "center", gap: 6 }]}
+                  onPress={() => {
+                    setInsertModalOpen(false);
+                    setDrawTool("rect");
+                  }}
+                >
+                  <Icon name="Square" size={14} color={theme.colors.foreground} />
+                  <Text style={pillText(false)}>Draw Box</Text>
+                </Pressable>
+                <Pressable
+                  style={[pill(false), { flexDirection: "row", alignItems: "center", gap: 6 }]}
+                  onPress={() => {
+                    setInsertModalOpen(false);
+                    setDrawTool("line");
+                  }}
+                >
+                  <Icon name="Minus" size={14} color={theme.colors.foreground} />
+                  <Text style={pillText(false)}>Draw Line</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>
+                Insert Workspace Image (PNG / JPG / SVG)
+              </Text>
+              <TextInput
+                placeholder="Search workspace images…"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                value={imageSearch}
+                onChangeText={setImageSearch}
+                style={{
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  borderRadius: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  fontSize: 12,
+                }}
+              />
+              <ScrollView style={{ maxHeight: 220 }}>
+                {imagesQuery.isPending ? (
+                  <ActivityIndicator size="small" color={theme.colors.accent} />
+                ) : (imagesQuery.data?.images.length ?? 0) === 0 ? (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>
+                    No PNG, JPG, or SVG images found in this workspace.
+                  </Text>
+                ) : (
+                  <View style={{ gap: 6 }}>
+                    {(imagesQuery.data?.images ?? []).map((img) => (
+                      <Pressable
+                        key={img.path}
+                        onPress={() => handleInsertWorkspaceImage(img.path)}
+                        style={{
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          flexDirection: "row",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                            {img.name}
+                          </Text>
+                          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                            {img.folder ? `${img.folder} · ` : ""}{img.ext.toUpperCase()} · {Math.max(1, Math.round(img.sizeBytes / 1024))} KB
+                          </Text>
+                        </View>
+                        <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "700" }}>Insert</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </ScrollView>
+            </View>
+          </View>
         </Modal.Content>
       </Modal>
 

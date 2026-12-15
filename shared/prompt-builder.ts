@@ -61,6 +61,14 @@ export function summarizeOperation(op: EditOperation): string {
       const target = op.targetLabel ? ` on ${op.targetLabel}` : "";
       return `Comment${target}: "${op.text.replace(/\s+/g, " ").slice(0, 44)}"`;
     }
+    case "add_shape": {
+      const lbl = op.shapeType === "arrow" ? "Arrow" : op.shapeType === "rect" ? "Box" : "Line";
+      return `Draw ${lbl} (${op.strokeColor})`;
+    }
+    case "add_image": {
+      const parts = op.imagePath.split("/");
+      return `Insert image "${parts[parts.length - 1] || op.imagePath}"`;
+    }
   }
 }
 
@@ -69,6 +77,7 @@ export interface PageEditsBundle {
   widthPt: number;
   heightPt: number;
   operations: readonly EditOperation[];
+  previewImagePath?: string;
 }
 
 export interface AgentSyncPromptInput {
@@ -117,7 +126,8 @@ function appendOperationsSection(
       let loc = `   - Location: (${c.x.toFixed(1)}, ${c.y.toFixed(1)}) pt (normalized x=${normX}%, y=${normY}%)`;
       if (c.bbox) {
         const [x0, y0, x1, y1] = c.bbox;
-        loc += `, target bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt`;
+        const areaTag = c.targetLabel ? "target bbox" : "area highlight bbox";
+        loc += `, ${areaTag}=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt`;
       }
       lines.push(loc);
     });
@@ -216,6 +226,20 @@ function appendOperationsSection(
           lines.push(`   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt`);
           break;
         }
+        case "add_shape": {
+          const kindName = op.shapeType === "arrow" ? "arrow" : op.shapeType === "rect" ? "box/rectangle" : "line";
+          const fillInfo = op.fillColor ? `, fill ${op.fillColor}` : "";
+          lines.push(`${n}. **Draw ${kindName}:** from (${op.x0.toFixed(1)}, ${op.y0.toFixed(1)}) to (${op.x1.toFixed(1)}, ${op.y1.toFixed(1)}) pt`);
+          lines.push(`   - Stroke ${op.strokeColor} (${op.strokeWidth.toFixed(1)} pt)${fillInfo}`);
+          break;
+        }
+        case "add_image": {
+          lines.push(`${n}. **Insert image:** \`${op.imagePath}\``);
+          lines.push(
+            `   - Target bbox=[${op.x.toFixed(1)}, ${op.y.toFixed(1)}, ${(op.x + op.width).toFixed(1)}, ${(op.y + op.height).toFixed(1)}] pt (${op.width.toFixed(1)} × ${op.height.toFixed(1)} pt)`,
+          );
+          break;
+        }
       }
     });
     lines.push("");
@@ -290,6 +314,9 @@ export function buildAgentSyncPrompt(input: AgentSyncPromptInput): string {
   } else {
     for (const p of activePages) {
       lines.push(`## Page ${p.pageIndex + 1} of ${pageCount}`);
+      if (p.previewImagePath) {
+        lines.push(`- **Page ${p.pageIndex + 1} target preview PNG:** \`${p.previewImagePath}\``);
+      }
       lines.push("");
       appendOperationsSection(lines, p.operations, p.widthPt, p.heightPt, "###");
     }

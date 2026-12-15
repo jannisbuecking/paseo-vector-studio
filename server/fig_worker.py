@@ -750,6 +750,8 @@ def apply_operations_to_page(
     text_deletes = [op for op in operations if op.get("kind") == "delete_text"]
     text_edits = [op for op in operations if op.get("kind") == "edit_text"]
     text_adds = [op for op in operations if op.get("kind") == "add_text"]
+    shape_adds = [op for op in operations if op.get("kind") == "add_shape"]
+    image_adds = [op for op in operations if op.get("kind") == "add_image"]
 
     # 1a. In-place shape/bar recolors (preserve any text inside the box via PDF_REDACT_TEXT_NONE + overlay=False!)
     in_place_recolors = [
@@ -911,6 +913,64 @@ def apply_operations_to_page(
             align_box=None,
         )
 
+    # 4. Newly inserted vector primitives (arrows, boxes, lines)
+    for op in shape_adds:
+        stype = str(op.get("shapeType", "rect"))
+        x0 = float(op.get("x0", 0.0))
+        y0 = float(op.get("y0", 0.0))
+        x1 = float(op.get("x1", 20.0))
+        y1 = float(op.get("y1", 20.0))
+        stroke = hex_to_rgb_tuple(op.get("strokeColor", "#2563eb"))
+        fill_hex = op.get("fillColor")
+        fill = hex_to_rgb_tuple(fill_hex) if fill_hex else None
+        width = max(0.5, min(12.0, float(op.get("strokeWidth", 1.5))))
+
+        if stype == "rect":
+            r = pymupdf.Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            if r.width >= 1.0 and r.height >= 1.0:
+                page.draw_rect(r, color=stroke, fill=fill, width=width, overlay=True)
+        elif stype == "line":
+            page.draw_line(pymupdf.Point(x0, y0), pymupdf.Point(x1, y1), color=stroke, width=width, overlay=True)
+        elif stype == "arrow":
+            dx = x1 - x0
+            dy = y1 - y0
+            length = math.hypot(dx, dy)
+            if length >= 2.0:
+                ux, uy = dx / length, dy / length
+                head_len = min(length * 0.45, max(7.0, width * 4.5))
+                head_half_w = head_len * 0.42
+                shaft_end = pymupdf.Point(x1 - ux * head_len * 0.7, y1 - uy * head_len * 0.7)
+                page.draw_line(pymupdf.Point(x0, y0), shaft_end, color=stroke, width=width, overlay=True)
+                px, py = -uy, ux
+                tip = pymupdf.Point(x1, y1)
+                left_pt = pymupdf.Point(x1 - ux * head_len + px * head_half_w, y1 - uy * head_len + py * head_half_w)
+                right_pt = pymupdf.Point(x1 - ux * head_len - px * head_half_w, y1 - uy * head_len - py * head_half_w)
+                page.draw_polyline([tip, left_pt, right_pt, tip], color=stroke, fill=stroke, width=0.5, closePath=True, overlay=True)
+
+    # 5. Newly inserted workspace images (PNG/JPG/WEBP raster or crisp vector SVG)
+    for op in image_adds:
+        img_abs = op.get("absImagePath")
+        if not img_abs or not os.path.exists(str(img_abs)):
+            continue
+        x = float(op.get("x", 20.0))
+        y = float(op.get("y", 20.0))
+        w = max(8.0, float(op.get("width", 100.0)))
+        h = max(8.0, float(op.get("height", 80.0)))
+        rect = pymupdf.Rect(x, y, x + w, y + h)
+        if str(img_abs).lower().endswith(".svg"):
+            svg_raw = pymupdf.open(str(img_abs))
+            try:
+                svg_pdf_bytes = svg_raw.convert_to_pdf()
+            finally:
+                svg_raw.close()
+            svg_doc = pymupdf.open("pdf", svg_pdf_bytes)
+            try:
+                page.show_pdf_page(rect, svg_doc, 0, overlay=True)
+            finally:
+                svg_doc.close()
+        else:
+            page.insert_image(rect, filename=str(img_abs), keep_proportion=True, overlay=True)
+
 
 def handle_inspect(req: dict[str, Any]) -> dict[str, Any]:
     file_path = req["filePath"]
@@ -955,7 +1015,7 @@ def draw_comment_pins(page: pymupdf.Page, operations: list[dict[str, Any]]) -> N
         b = op.get("bbox")
         if b and len(b) == 4:
             box = pymupdf.Rect(float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-            page.draw_rect(box, color=amber_fill, width=1.4, dashes="[3 2] 0", overlay=True)
+            page.draw_rect(box, color=amber_fill, fill=amber_fill, fill_opacity=0.12, width=1.4, dashes="[3 2] 0", overlay=True)
 
         cx = max(pr.x0 + pin_r + 1.0, min(float(op.get("x", 40.0)), pr.x1 - pin_r - 1.0))
         cy = max(pr.y0 + pin_r + 1.0, min(float(op.get("y", 40.0)), pr.y1 - pin_r - 1.0))
@@ -1109,6 +1169,118 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def handle_thumbnails(req: dict[str, Any]) -> dict[str, Any]:
+    file_path = req["filePath"]
+    max_pages = max(1, min(60, int(req.get("maxPages", 40))))
+    doc, _ = get_cached_pdf(file_path)
+    total = len(doc)
+    thumbs: list[dict[str, Any]] = []
+    for idx in range(min(total, max_pages)):
+        page = doc[idx]
+        pr = page.rect
+        max_dim = max(1.0, pr.width, pr.height)
+        scale = min(140.0 / max_dim, 0.75)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+        jpg = pix.tobytes("jpeg", jpg_quality=76)
+        b64 = base64.b64encode(jpg).decode("ascii")
+        thumbs.append(
+            {
+                "pageIndex": idx,
+                "widthPt": round(pr.width, 2),
+                "heightPt": round(pr.height, 2),
+                "rotation": int(page.rotation),
+                "imageDataUri": f"data:image/jpeg;base64,{b64}",
+            }
+        )
+    return {"pageCount": total, "thumbnails": thumbs}
+
+
+def handle_page_op(req: dict[str, Any]) -> dict[str, Any]:
+    file_path = req["filePath"]
+    output_path = req.get("outputPath") or file_path
+    backup_path = req.get("backupPath")
+    page_index = int(req.get("pageIndex", 0))
+    action = str(req.get("action", ""))
+
+    created_backup = False
+    if backup_path and os.path.abspath(file_path) == os.path.abspath(output_path):
+        if not os.path.exists(backup_path):
+            shutil.copy2(file_path, backup_path)
+            created_backup = True
+            _invalidate_cache_for(backup_path)
+
+    src_doc, _ = get_cached_pdf(file_path)
+    dst_doc = pymupdf.open()
+    tmp_out = f"{output_path}.figedit.{os.getpid()}.tmp"
+    new_idx = page_index
+    try:
+        dst_doc.insert_pdf(src_doc)
+        try:
+            if src_doc.metadata:
+                dst_doc.set_metadata(src_doc.metadata)
+        except Exception:
+            pass
+        total = len(dst_doc)
+        if total == 0:
+            raise ValueError("Document has no pages")
+        pidx = max(0, min(page_index, total - 1))
+
+        if action == "rotate_cw":
+            pg = dst_doc[pidx]
+            pg.set_rotation((pg.rotation + 90) % 360)
+            new_idx = pidx
+        elif action == "rotate_ccw":
+            pg = dst_doc[pidx]
+            pg.set_rotation((pg.rotation - 90) % 360)
+            new_idx = pidx
+        elif action == "duplicate":
+            dst_doc.fullcopy_page(pidx, pidx + 1)
+            new_idx = pidx + 1
+        elif action == "insert_blank":
+            pr = dst_doc[pidx].rect
+            dst_doc.new_page(pno=pidx + 1, width=pr.width, height=pr.height)
+            new_idx = pidx + 1
+        elif action == "delete":
+            if total <= 1:
+                raise ValueError("Cannot delete the only page of a PDF")
+            dst_doc.delete_page(pidx)
+            new_idx = max(0, min(pidx, len(dst_doc) - 1))
+        elif action == "move_up":
+            if pidx > 0:
+                dst_doc.move_page(pidx, pidx - 1)
+                new_idx = pidx - 1
+            else:
+                new_idx = 0
+        elif action == "move_down":
+            if pidx < total - 1:
+                dst_doc.move_page(pidx, pidx + 2 if pidx + 2 < total else -1)
+                new_idx = pidx + 1
+            else:
+                new_idx = total - 1
+        else:
+            raise ValueError(f"Unknown page action: {action}")
+
+        new_count = len(dst_doc)
+        dst_doc.save(tmp_out, garbage=3, deflate=True)
+    except Exception:
+        try:
+            if os.path.exists(tmp_out):
+                os.unlink(tmp_out)
+        except Exception:
+            pass
+        raise
+    finally:
+        dst_doc.close()
+
+    _invalidate_cache_for(output_path)
+    os.replace(tmp_out, output_path)
+    return {
+        "pageCount": new_count,
+        "newPageIndex": new_idx,
+        "createdBackup": created_backup,
+    }
+
+
 def main() -> None:
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -1128,6 +1300,10 @@ def main() -> None:
                 result = handle_preview(payload)
             elif cmd == "save":
                 result = handle_save(payload)
+            elif cmd == "thumbnails":
+                result = handle_thumbnails(payload)
+            elif cmd == "page_op":
+                result = handle_page_op(payload)
             else:
                 raise ValueError(f"Unknown command: {cmd}")
             resp = {"id": req_id, "ok": True, "result": result}

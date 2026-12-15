@@ -47,6 +47,14 @@ export function currentBBoxOf(item: SelectionItem, ctx: GroupContext): BBox | nu
     if (!op || op.kind !== "comment") return null;
     return [op.x - 10, op.y - 10, op.x + 10, op.y + 10];
   }
+  if (item.kind === "shape") {
+    if (!op || op.kind !== "add_shape") return null;
+    return [Math.min(op.x0, op.x1), Math.min(op.y0, op.y1), Math.max(op.x0, op.x1), Math.max(op.y0, op.y1)];
+  }
+  if (item.kind === "image") {
+    if (!op || op.kind !== "add_image") return null;
+    return [op.x, op.y, op.x + op.width, op.y + op.height];
+  }
   return null;
 }
 
@@ -62,6 +70,18 @@ export function describeSelectionItem(item: SelectionItem, ctx: GroupContext): s
   if (item.kind === "comment") {
     const op = ctx.operations.find((o) => o.kind === "comment" && o.id === item.id);
     return op && op.kind === "comment" ? `Comment: "${op.text.slice(0, 24)}"` : "Agent comment";
+  }
+  if (item.kind === "shape") {
+    const op = ctx.operations.find((o) => o.kind === "add_shape" && o.id === item.id);
+    return op && op.kind === "add_shape" ? `Added ${op.shapeType}` : "Added shape";
+  }
+  if (item.kind === "image") {
+    const op = ctx.operations.find((o) => o.kind === "add_image" && o.id === item.id);
+    if (op && op.kind === "add_image") {
+      const parts = op.imagePath.split("/");
+      return `Image: ${parts[parts.length - 1] || op.imagePath}`;
+    }
+    return "Added image";
   }
   const op = ctx.operations.find((o) => o.kind === "add_text" && o.id === item.id);
   return op && op.kind === "add_text" ? `"${op.text.slice(0, 28)}"` : "Added label";
@@ -172,6 +192,38 @@ export function applyItemDeltas(
     } else if (item.kind === "comment") {
       next = next.map((op) =>
         op.kind === "comment" && op.id === item.id
+          ? {
+              ...op,
+              x: Math.round((op.x + rdx) * 10) / 10,
+              y: Math.round((op.y + rdy) * 10) / 10,
+              ...(op.bbox
+                ? {
+                    bbox: [
+                      Math.round((op.bbox[0] + rdx) * 10) / 10,
+                      Math.round((op.bbox[1] + rdy) * 10) / 10,
+                      Math.round((op.bbox[2] + rdx) * 10) / 10,
+                      Math.round((op.bbox[3] + rdy) * 10) / 10,
+                    ] as BBox,
+                  }
+                : {}),
+            }
+          : op,
+      );
+    } else if (item.kind === "shape") {
+      next = next.map((op) =>
+        op.kind === "add_shape" && op.id === item.id
+          ? {
+              ...op,
+              x0: Math.round((op.x0 + rdx) * 10) / 10,
+              y0: Math.round((op.y0 + rdy) * 10) / 10,
+              x1: Math.round((op.x1 + rdx) * 10) / 10,
+              y1: Math.round((op.y1 + rdy) * 10) / 10,
+            }
+          : op,
+      );
+    } else if (item.kind === "image") {
+      next = next.map((op) =>
+        op.kind === "add_image" && op.id === item.id
           ? {
               ...op,
               x: Math.round((op.x + rdx) * 10) / 10,
@@ -301,7 +353,7 @@ export function applyGroupDelete(
         bgColor: reg.bgColor,
         containedTexts: reg.containedTexts,
       });
-    } else if (item.kind === "added" || item.kind === "comment") {
+    } else if (item.kind === "added" || item.kind === "comment" || item.kind === "shape" || item.kind === "image") {
       next = next.filter((op) => op.id !== item.id);
     }
   }
