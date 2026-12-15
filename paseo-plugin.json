@@ -3,7 +3,12 @@
   "name": "Vector Studio",
   "description": "Visual editor for PDF, SVG, HTML, Markdown, and LaTeX files inside Paseo with live browser HTML mode, smart snap guides, comment pins, page management, and Sync to Agent.",
   "icon": "assets/icon.png",
-  "media": [],
+  "media": [
+    "assets/listing/01-hero.png",
+    "assets/listing/02-vector-editing.png",
+    "assets/listing/03-live-html-agent-sync.png",
+    "assets/listing/04-multi-format-studio.png"
+  ],
   "requirements": {
     "paseo": ">=0.18.0"
   },

@@ -1,6 +1,28 @@
 # Vector Studio for Paseo
 
-Interactive visual editor for **PDF, SVG, HTML, Markdown, and LaTeX** files right inside [Paseo](https://paseo.sh)—built for tweaking scientific figures, papers, slide decks, reports, and notes visually, dropping comment pins for your AI agent, and syncing exact changes back to source files or saving directly as vector PDF.
+Interactive visual editor for **PDF, SVG, HTML, Markdown, and LaTeX** files right inside [Paseo](https://paseo.sh) — built for tweaking scientific figures, interactive HTML apps, papers, slide decks, reports, and notes visually, dropping comment pins for your AI agent, and syncing exact changes back to source files or saving directly as vector PDF.
+
+![Vector Studio overview showing direct PDF editing, live interactive HTML mode, and rich Markdown reflow](assets/listing/01-hero.png)
+
+## Showcase
+
+### Direct vector editing with embedded fonts and split compare
+
+Click, drag, resize, align, or edit text inline (`B`, `I`, `U`, `x²`, `x₂`) while preserving embedded TrueType fonts, mixed bold/italic/monospace runs, and multi-line paragraph reflow. Magnetic Smart Snap Guides keep labels and bars aligned at 60 FPS, and Before/After Split Compare previews every change before saving.
+
+![Direct vector editing with Smart Snap Guides, Inspector controls, and Before/After Split Compare](assets/listing/02-vector-editing.png)
+
+### Live interactive HTML browsing, DOM editing, and Sync to Agent
+
+Open `.html` files directly in a live browser view with local CSS, JS, and images bundled automatically. Switch smoothly between **Browse**, **Edit**, and **Comment** without reloading, then attach exact CSS selectors and numbered comment pins straight to your Paseo chat draft or send directly to an agent.
+
+![Live HTML Studio with DOM inspection, numbered comment pin, and Sync to Agent dialog](assets/listing/03-live-html-agent-sync.png)
+
+### Five workspace document formats in one studio
+
+Work seamlessly across multi-page **PDF** slide decks and papers, recolorable **SVG** diagrams, **HTML** web apps, **Markdown** notes, and **LaTeX** manuscripts.
+
+![Multi-format studio showcasing PDF slide decks, SVG diagrams, Markdown notes, and LaTeX manuscripts](assets/listing/04-multi-format-studio.png)
 
 ## Features
 
@@ -22,10 +44,10 @@ Requires Paseo `>=0.18.0` with plugins enabled, Node.js (`npm`), and either [`uv
 paseo plugin add https://github.com/jannisbuecking/paseo-vector-studio.git
 ```
 
-## Opening a PDF or SVG
+## Opening a file
 
 - Click **`Vector Studio`** in the top-right workspace header.
-- Open any `.pdf` or `.svg` from the Files tree via **Open with → Vector Studio**.
+- Open any `.pdf`, `.svg`, `.html`/`.htm`, `.md`, or `.tex` file from the Files tree via **Open with → Vector Studio**.
 - Run `/vector [path]` in chat or **Open Vector Studio** from the Command Center.
 
 ## Development
