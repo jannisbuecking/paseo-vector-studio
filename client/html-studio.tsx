@@ -1327,10 +1327,10 @@ export function HtmlStudioView({
                 <Text style={pillText(mode === "edit")}>Edit</Text>
               </Pressable>
               <Pressable
-                style={pill(mode === "comment", mode === "comment" ? "amber" : undefined)}
+                style={pill(mode === "comment")}
                 onPress={() => setMode("comment")}
               >
-                <Text style={pillText(mode === "comment", mode === "comment" ? "amber" : undefined)}>Comment</Text>
+                <Text style={pillText(mode === "comment")}>Comment</Text>
               </Pressable>
             </View>
 
