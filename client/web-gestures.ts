@@ -155,6 +155,28 @@ export function setWebCursor(node: unknown, cursor: string): void {
   if (el.style) el.style.cursor = cursor;
 }
 
+export function markWebToolbar(node: unknown): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return;
+  const el = node as DomElementLike;
+  el.setAttribute?.("data-pdf-toolbar", "1");
+}
+
+export function shouldTooltipAlignLeft(node: unknown): boolean {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") return false;
+  const el = node as DomElementLike;
+  if (typeof el.getBoundingClientRect !== "function") return false;
+  const btnRect = el.getBoundingClientRect();
+  let cur: DomElementLike | null | undefined = el.parentElement;
+  while (cur) {
+    if (cur.getAttribute?.("data-pdf-toolbar") === "1" && typeof cur.getBoundingClientRect === "function") {
+      const tbRect = cur.getBoundingClientRect();
+      return btnRect.left - tbRect.left < 160;
+    }
+    cur = cur.parentElement;
+  }
+  return btnRect.left < 160;
+}
+
 export function styleWebTooltip(node: unknown): void {
   if (Platform.OS !== "web" || !node || typeof node !== "object") return;
   const el = node as DomElementLike;

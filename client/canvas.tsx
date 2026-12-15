@@ -3,7 +3,7 @@ import { Image, PanResponder, Platform, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { BBox, EditOperation, RegionCandidate, TextElement } from "../shared/contracts";
-import { attachWebMarquee, localPointInNode, markWebHitbox } from "./web-gestures";
+import { attachWebHover, attachWebMarquee, localPointInNode, markWebHitbox } from "./web-gestures";
 
 export interface SelectionItem {
   kind: "text" | "region" | "added";
@@ -268,11 +268,20 @@ function DraggableHitbox({
       ? `${liveDx / scaleX >= 0 ? "+" : ""}${(liveDx / scaleX).toFixed(1)}, ${liveDy / scaleY >= 0 ? "+" : ""}${(liveDy / scaleY).toFixed(1)} pt`
       : badgeText;
 
-  const setHitboxRef = useMemo(() => (node: unknown) => markWebHitbox(node, "hitbox"), []);
+  const [hovered, setHovered] = useState(false);
+  const [boxNode, setBoxNode] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (!boxNode) return;
+    markWebHitbox(boxNode, "hitbox");
+    return attachWebHover(boxNode, setHovered);
+  }, [boxNode]);
+
+  const showHover = hovered && !isMoving && borderWidth === 0;
 
   return (
     <View
-      ref={setHitboxRef}
+      ref={setBoxNode}
       testID="pdf-hitbox"
       {...pan.panHandlers}
       style={{
@@ -281,10 +290,10 @@ function DraggableHitbox({
         top: top + liveDy,
         width,
         height,
-        borderWidth: isMoving ? 2 : borderWidth,
-        borderStyle: isMoving ? "solid" : borderStyle,
-        borderColor,
-        backgroundColor: isMoving ? "rgba(37, 99, 235, 0.14)" : backgroundColor,
+        borderWidth: isMoving ? 2 : showHover ? 1 : borderWidth,
+        borderStyle: isMoving ? "solid" : showHover ? "dashed" : borderStyle,
+        borderColor: showHover ? "rgba(37, 99, 235, 0.45)" : borderColor,
+        backgroundColor: isMoving ? "rgba(37, 99, 235, 0.14)" : showHover ? "rgba(37, 99, 235, 0.05)" : backgroundColor,
         borderRadius,
         zIndex: isMoving ? 80 : zIndex,
       }}
