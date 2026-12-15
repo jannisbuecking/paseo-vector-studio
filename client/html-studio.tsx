@@ -62,6 +62,8 @@ interface DomEventLike {
   target?: unknown;
   clientX?: number;
   clientY?: number;
+  deltaX?: number;
+  deltaY?: number;
   button?: number;
   key?: string;
   shiftKey?: boolean;
@@ -82,14 +84,15 @@ interface DomDocLike {
     scrollY?: number;
     innerWidth?: number;
     innerHeight?: number;
+    scrollBy?: (x: number, y: number) => void;
     getComputedStyle?: (el: DomElLike) => DomStyleLike;
   } | null;
   createElement: (tag: string) => DomElLike;
   querySelector: (sel: string) => DomElLike | null;
   querySelectorAll: (sel: string) => { length: number; [idx: number]: DomElLike };
   elementFromPoint?: (x: number, y: number) => DomElLike | null;
-  addEventListener: (type: string, fn: (ev: DomEventLike) => void, capture?: boolean) => void;
-  removeEventListener: (type: string, fn: (ev: DomEventLike) => void, capture?: boolean) => void;
+  addEventListener: (type: string, fn: (ev: DomEventLike) => void, options?: boolean | { capture?: boolean; passive?: boolean }) => void;
+  removeEventListener: (type: string, fn: (ev: DomEventLike) => void, options?: boolean | { capture?: boolean; passive?: boolean }) => void;
 }
 
 interface DomIframeLike extends DomElLike {
@@ -103,6 +106,8 @@ export type HtmlStudioMode = "browse" | "edit" | "comment";
 
 interface HtmlElementSnapshot {
   text: string;
+  isLeaf: boolean;
+  textMutated: boolean;
   color: string;
   backgroundColor: string;
   fontSize: string;
@@ -362,7 +367,9 @@ function applyEditToElement(el: DomElLike, ed: HtmlDomEdit): void {
     return;
   }
   el.style.display = ed.original.display;
-  if (ed.newText !== undefined) {
+  // NEVER overwrite textContent on container elements that have child tags (preserves pill badges, icons & formatting!)
+  if (ed.newText !== undefined && ed.original.isLeaf && (!el.children || el.children.length === 0)) {
+    ed.original.textMutated = true;
     el.textContent = ed.newText;
   }
   if (Math.abs(ed.dx) >= 0.5 || Math.abs(ed.dy) >= 0.5) {
@@ -387,7 +394,10 @@ function applyEditToElement(el: DomElLike, ed: HtmlDomEdit): void {
 }
 
 function restoreElementSnapshot(el: DomElLike, snap: HtmlElementSnapshot): void {
-  el.textContent = snap.text;
+  // ONLY restore textContent on leaf text elements whose text we actually mutated (NEVER destroy child DOM nodes!)
+  if (snap.isLeaf && snap.textMutated && (!el.children || el.children.length === 0)) {
+    el.textContent = snap.text;
+  }
   el.style.color = snap.color;
   el.style.backgroundColor = snap.backgroundColor;
   el.style.fontSize = snap.fontSize;
@@ -417,6 +427,10 @@ export function HtmlStudioView({
   const [mode, setMode] = useState<HtmlStudioMode>("browse");
   const modeRef = useRef<HtmlStudioMode>(mode);
   modeRef.current = mode;
+
+  const [zoom, setZoom] = useState(1.0);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
 
   const [sidebarOpen, setSidebarOpen] = useState(() => !layout.compact && winWidth >= 900);
   const [sidebarWidth, setSidebarWidth] = useState(210);
@@ -598,8 +612,11 @@ export function HtmlStudioView({
   const ensureSnapshotFor = useCallback((el: DomElLike, selector: string): HtmlElementSnapshot => {
     const existing = snapshotsBySelectorRef.current.get(selector);
     if (existing) return existing;
+    const isLeaf = !el.children || el.children.length === 0;
     const snap: HtmlElementSnapshot = {
       text: el.textContent ?? "",
+      isLeaf,
+      textMutated: false,
       color: el.style.color || "",
       backgroundColor: el.style.backgroundColor || "",
       fontSize: el.style.fontSize || "",
@@ -665,8 +682,14 @@ export function HtmlStudioView({
     setSelectedCommentId(null);
 
     const iframe = g.document.createElement("iframe") as DomIframeLike;
-    iframe.style.width = "100%";
-    iframe.style.height = "100%";
+    const z0 = zoomRef.current;
+    iframe.style.position = "absolute";
+    iframe.style.top = "0";
+    iframe.style.left = "0";
+    iframe.style.width = `${100 / z0}%`;
+    iframe.style.height = `${100 / z0}%`;
+    iframe.style.transform = z0 === 1 ? "none" : `scale(${z0})`;
+    iframe.style.transformOrigin = "0 0";
     iframe.style.border = "0";
     iframe.style.display = "block";
     iframe.style.backgroundColor = "#ffffff";
@@ -754,7 +777,10 @@ export function HtmlStudioView({
         if (dragState && m === "edit") {
           const dx = (ev.clientX ?? 0) - dragState.startX;
           const dy = (ev.clientY ?? 0) - dragState.startY;
-          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragState.moved = true;
+          if (!dragState.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+            dragState.moved = true;
+            ensureSnapshotFor(dragState.el, dragState.selector);
+          }
           if (dragState.moved) {
             const totalDx = dragState.baseDx + dx;
             const totalDy = dragState.baseDy + dy;
@@ -797,7 +823,6 @@ export function HtmlStudioView({
         if (activeInlineEl === target) return;
         const selector = buildCssSelector(target, doc);
         const existing = changesRef.current.find((c): c is HtmlDomEdit => c.kind === "dom_edit" && c.selector === selector);
-        ensureSnapshotFor(target, selector);
         dragState = {
           el: target,
           selector,
@@ -937,6 +962,7 @@ export function HtmlStudioView({
           const nextText = (target.textContent ?? "").trim();
           const viewCtx = getActiveViewContext(doc);
           if (nextText !== snap.text.trim()) {
+            snap.textMutated = true;
             commitChanges((prev) => {
               const idx = prev.findIndex((c) => c.kind === "dom_edit" && c.selector === selector);
               if (idx >= 0) {
@@ -986,12 +1012,57 @@ export function HtmlStudioView({
         }
       };
 
+      // Support macOS trackpad pinch-to-zoom (ctrl+wheel) inside iframe while keeping native 2D scrolling untouched!
+      const onWheel = (ev: DomEventLike) => {
+        if (ev.ctrlKey || ev.metaKey) {
+          ev.preventDefault();
+          const dy = ev.deltaY ?? 0;
+          if (Math.abs(dy) < 0.01) return;
+          const factor = Math.exp(-dy * 0.008);
+          setZoom((prev) => {
+            const next = Math.max(0.5, Math.min(2.5, prev * factor));
+            return Math.round(next * 100) / 100;
+          });
+        }
+      };
+
+      // Ensure iframe root & body are smoothly scrollable in both axes (overrides body { overflow-x: hidden } when zoomed/narrow)
+      if (doc.documentElement) {
+        doc.documentElement.style.overflowX = "auto";
+        doc.documentElement.style.overflowY = "auto";
+      }
+      if (doc.body) {
+        doc.body.style.overflowX = "auto";
+        doc.body.style.overflowY = "auto";
+      }
+
+      const onKeyDown = (kev: DomEventLike) => {
+        if (!(kev.metaKey || kev.ctrlKey)) return;
+        const k = (kev.key || "").toLowerCase();
+        if (k === "=" || k === "+") {
+          kev.preventDefault();
+          setZoom((z) => Math.min(2.5, Math.round((z + 0.15) * 100) / 100));
+        } else if (k === "-") {
+          kev.preventDefault();
+          setZoom((z) => Math.max(0.5, Math.round((z - 0.15) * 100) / 100));
+        } else if (k === "0") {
+          kev.preventDefault();
+          setZoom(1.0);
+        } else if (k === "z" && !activeInlineEl) {
+          kev.preventDefault();
+          if (kev.shiftKey) handleRedo();
+          else handleUndo();
+        }
+      };
+
       doc.addEventListener("mousemove", onMouseMove, true);
       doc.addEventListener("mousedown", onMouseDown, true);
       doc.addEventListener("mouseup", onMouseUp, true);
       doc.addEventListener("click", onClickCapture, true);
       doc.addEventListener("dblclick", onDblClickCapture, true);
       doc.addEventListener("scroll", onScroll, true);
+      doc.addEventListener("wheel", onWheel, { capture: true, passive: false });
+      doc.addEventListener("keydown", onKeyDown, true);
 
       renderPinsOverlay(doc, changesRef.current);
 
@@ -1002,6 +1073,8 @@ export function HtmlStudioView({
         doc.removeEventListener("click", onClickCapture, true);
         doc.removeEventListener("dblclick", onDblClickCapture, true);
         doc.removeEventListener("scroll", onScroll, true);
+        doc.removeEventListener("wheel", onWheel, true);
+        doc.removeEventListener("keydown", onKeyDown, true);
       };
     };
 
@@ -1012,6 +1085,16 @@ export function HtmlStudioView({
       iframeRef.current = null;
     };
   }, [htmlContent, commitChanges, ensureSnapshotFor]);
+
+  // Apply crisp transform-based zoom on the iframe itself (keeps all inner coordinates, scrollbars, hover boxes & pins 100% exact!)
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+    iframe.style.width = `${100 / zoom}%`;
+    iframe.style.height = `${100 / zoom}%`;
+    iframe.style.transform = zoom === 1 ? "none" : `scale(${zoom})`;
+    iframe.style.transformOrigin = "0 0";
+  }, [zoom]);
 
   // Agent recipients for Sync to Agent
   const agentsQuery = useQuery({
@@ -1203,9 +1286,9 @@ export function HtmlStudioView({
   const effectiveSidebarWidth = Math.min(sidebarWidth, Math.max(210, Math.round(winWidth * 0.45)));
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }}>
+    <View style={{ flex: 1, minHeight: 0, flexDirection: "row", backgroundColor: theme.colors.surface0, overflow: "hidden" }}>
       {/* Left main column: Toolbar + Live Interactive Browser Iframe */}
-      <View style={{ flex: 1, minWidth: 0 }}>
+      <View style={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden" }}>
         {/* Top Toolbar */}
         <View
           style={{
@@ -1248,6 +1331,25 @@ export function HtmlStudioView({
                 onPress={() => setMode("comment")}
               >
                 <Text style={pillText(mode === "comment", mode === "comment" ? "amber" : undefined)}>Comment</Text>
+              </Pressable>
+            </View>
+
+            {/* Zoom controls (matches PDF mode; pinch-to-zoom also works on trackpad!) */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Pressable
+                style={pill(false)}
+                onPress={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.15) * 100) / 100))}
+              >
+                <Text style={pillText(false)}>−</Text>
+              </Pressable>
+              <Pressable style={pill(false)} onPress={() => setZoom(1.0)}>
+                <Text style={pillText(false)}>{Math.round(zoom * 100)}%</Text>
+              </Pressable>
+              <Pressable
+                style={pill(false)}
+                onPress={() => setZoom((z) => Math.min(2.5, Math.round((z + 0.15) * 100) / 100))}
+              >
+                <Text style={pillText(false)}>+</Text>
               </Pressable>
             </View>
 
@@ -1327,7 +1429,7 @@ export function HtmlStudioView({
         {/* Live Interactive Browser Iframe Host */}
         <View
           ref={iframeHostRef as never}
-          style={{ flex: 1, width: "100%", height: "100%", backgroundColor: "#ffffff" }}
+          style={{ flex: 1, minHeight: 0, position: "relative", width: "100%", overflow: "hidden", backgroundColor: "#ffffff" }}
         />
       </View>
 
