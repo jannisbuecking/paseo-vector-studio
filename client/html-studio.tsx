@@ -12,6 +12,7 @@ import {
   workspaceRecipients,
   type WorkspaceAgentInfo,
 } from "./agent-sync";
+import { setWebCursor } from "./web-gestures";
 
 // Minimal structural DOM typings (tsconfig uses ES2023 without lib.dom)
 interface DomRectLike {
@@ -474,17 +475,32 @@ export function HtmlStudioView({
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
           sidebarResizeStartRef.current = sidebarWidthRef.current;
+          // Disable iframe pointer-events synchronously so the iframe never steals mousemove/mouseup while dragging!
+          if (iframeRef.current) iframeRef.current.style.pointerEvents = "none";
           setResizingSidebar(true);
         },
         onPanResponderMove: (_, gs) => {
           const next = Math.max(210, Math.min(560, Math.round(sidebarResizeStartRef.current - gs.dx)));
           setSidebarWidth(next);
         },
-        onPanResponderRelease: () => setResizingSidebar(false),
-        onPanResponderTerminate: () => setResizingSidebar(false),
+        onPanResponderRelease: () => {
+          if (iframeRef.current) iframeRef.current.style.pointerEvents = "auto";
+          setResizingSidebar(false);
+        },
+        onPanResponderTerminate: () => {
+          if (iframeRef.current) iframeRef.current.style.pointerEvents = "auto";
+          setResizingSidebar(false);
+        },
       }),
     [],
   );
+
+  // Safety net: keep iframe pointer-events synchronized with resizingSidebar state
+  useEffect(() => {
+    if (iframeRef.current) {
+      iframeRef.current.style.pointerEvents = resizingSidebar ? "none" : "auto";
+    }
+  }, [resizingSidebar]);
 
   const htmlQuery = useQuery({
     queryKey: ["fig-editor.html", workspaceId, path, revision ?? 0, reloadNonce],
@@ -1433,15 +1449,32 @@ export function HtmlStudioView({
         />
       </View>
 
-      {/* Resizable Divider */}
+      {/* Draggable Sidebar Resize Handle (identical to PDF mode) */}
       {sidebarOpen && !isCompact && (
         <View
+          ref={(node) => setWebCursor(node, "col-resize")}
           {...sidebarResizePan.panHandlers}
+          accessibilityLabel="Resize sidebar"
           style={{
-            width: 5,
-            backgroundColor: resizingSidebar ? theme.colors.accent : theme.colors.border,
+            width: 7,
+            backgroundColor: resizingSidebar ? theme.colors.accent : theme.colors.surface0,
+            borderLeftWidth: 1,
+            borderRightWidth: 1,
+            borderColor: resizingSidebar ? theme.colors.accent : theme.colors.border,
+            alignItems: "center",
+            justifyContent: "center",
           }}
-        />
+        >
+          <View
+            style={{
+              width: 2,
+              height: 28,
+              borderRadius: 1,
+              backgroundColor: resizingSidebar ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+              opacity: 0.45,
+            }}
+          />
+        </View>
       )}
 
       {/* Inspector Sidebar */}
