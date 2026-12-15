@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+import difflib
 from functools import lru_cache
 import html as html_lib
 import io
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -26,6 +28,9 @@ _MAX_CACHED_DOCS = 4
 _MAX_CACHED_FONT_PAGES = 12
 _DOC_CACHE: OrderedDict[tuple[str, int, int], pymupdf.Document] = OrderedDict()
 _FONT_CACHE: OrderedDict[tuple[str, int, int, int], list[tuple[str, pymupdf.Font]]] = OrderedDict()
+_TEXT_CACHE: OrderedDict[tuple[str, int, int, int], list[dict[str, Any]]] = OrderedDict()
+_CHROMIUM_BIN_CHECKED = False
+_CHROMIUM_BIN_PATH: str | None = None
 
 
 def _file_cache_key(file_path: str) -> tuple[str, int, int]:
@@ -45,6 +50,8 @@ def _invalidate_cache_for(file_path: str) -> None:
                 pass
     for k in [key for key in _FONT_CACHE if key[0] == abs_path]:
         _FONT_CACHE.pop(k, None)
+    for k in [key for key in _TEXT_CACHE if key[0] == abs_path]:
+        _TEXT_CACHE.pop(k, None)
 
 
 def get_cached_pdf(file_path: str) -> tuple[pymupdf.Document, tuple[str, int, int]]:
@@ -89,6 +96,29 @@ def get_cached_embedded_fonts(
     while len(_FONT_CACHE) > _MAX_CACHED_FONT_PAGES:
         _FONT_CACHE.popitem(last=False)
     return fonts
+
+
+def get_cached_text_elements(
+    src_doc: pymupdf.Document,
+    doc_key: tuple[str, int, int],
+    page_index: int,
+    pix: pymupdf.Pixmap | None = None,
+    scale: float = 1.0,
+) -> list[dict[str, Any]]:
+    tkey = (doc_key[0], doc_key[1], doc_key[2], page_index)
+    cached = _TEXT_CACHE.get(tkey)
+    if cached is not None:
+        _TEXT_CACHE.move_to_end(tkey)
+        return cached
+    texts = extract_text_elements(src_doc[page_index], pix, scale)
+    _TEXT_CACHE[tkey] = texts
+    while len(_TEXT_CACHE) > _MAX_CACHED_FONT_PAGES:
+        _TEXT_CACHE.popitem(last=False)
+    return texts
+
+
+def _public_text_elements(texts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in it.items() if not k.startswith("_")} for it in texts]
 
 
 def rgb_int_to_hex(color_int: int) -> str:
@@ -638,6 +668,133 @@ def _latex_to_pdf_bytes(tex_path: Path) -> bytes:
     return _render_html_to_pdf_bytes(html_str, base_dir=tex_path.parent)
 
 
+def _find_working_chromium() -> str | None:
+    """Locate a working Chromium/Chrome/Edge/Brave binary across macOS, Linux, and Windows (cached)."""
+    global _CHROMIUM_BIN_CHECKED, _CHROMIUM_BIN_PATH
+    if _CHROMIUM_BIN_CHECKED:
+        return _CHROMIUM_BIN_PATH
+    _CHROMIUM_BIN_CHECKED = True
+
+    candidates: list[str] = []
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ])
+    elif sys_name == "windows":
+        for env_k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_k, "")
+            if base:
+                candidates.extend([
+                    os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
+                    os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    os.path.join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                ])
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "msedge", "brave-browser"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    # Also check Playwright's cached browser if present
+    pw_root = Path.home() / ".cache" / "ms-playwright"
+    if pw_root.exists():
+        for exe_name in ("chrome", "chrome-headless-shell"):
+            for p in sorted(pw_root.glob(f"chromium*/**/{exe_name}"), reverse=True):
+                if p.is_file() and os.access(str(p), os.X_OK):
+                    candidates.append(str(p))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen or not os.path.exists(cand):
+            continue
+        seen.add(cand)
+        try:
+            proc = subprocess.run([cand, "--version"], capture_output=True, timeout=4)
+            if proc.returncode == 0:
+                _CHROMIUM_BIN_PATH = cand
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _sanitize_html_for_story(html_text: str) -> str:
+    """Make modern web-app HTML/CSS safe for MuPDF Story (strip <script>, resolve CSS vars, drop calc())."""
+    # Strip <script> blocks (can be 500KB+ in single-file apps and Story doesn't run JS)
+    cleaned = re.sub(r"<script\b[^>]*>[\s\S]*?</script>", "", html_text, flags=re.IGNORECASE)
+
+    # Extract CSS custom properties from :root { --foo: bar; }
+    css_vars: dict[str, str] = {}
+    for m in re.finditer(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;}{]+);", cleaned):
+        name, val = m.group(1).strip(), m.group(2).strip()
+        if name not in css_vars and "var(" not in val:
+            css_vars[name] = val
+
+    def _clean_style_block(match: re.Match[str]) -> str:
+        open_tag, css_body, close_tag = match.group(1), match.group(2), match.group(3)
+        # Resolve var(--name, fallback) up to 2 passes
+        for _ in range(2):
+            def _sub_var(vm: re.Match[str]) -> str:
+                vname = vm.group(1).strip()
+                fallback = (vm.group(2) or "").strip()
+                return css_vars.get(vname, fallback or "inherit")
+            css_body = re.sub(r"var\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*([^)]+))?\)", _sub_var, css_body)
+        # Remove @keyframes blocks (unsupported in MuPDF CSS parser)
+        css_body = re.sub(r"@(?:-webkit-)?keyframes\s+[^{]+\{(?:[^{}]|\{[^{}]*\})*\}", "", css_body, flags=re.IGNORECASE)
+        # Convert linear-gradient(...) backgrounds to their first solid hex/rgb color so white-on-gradient buttons stay readable
+        def _grad_to_solid(gm: re.Match[str]) -> str:
+            prop, val = gm.group(1), gm.group(2)
+            cm = re.search(r"#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)", val)
+            return f"background-color: {cm.group(0)};" if cm else ""
+        css_body = re.sub(r"(background(?:-image)?)\s*:([^;{}]*linear-gradient\([^;{}]*);?", _grad_to_solid, css_body, flags=re.IGNORECASE)
+        # Drop individual CSS declarations containing calc()/clamp()/env() that can abort MuPDF CSS
+        css_body = re.sub(r"[a-zA-Z_-]+\s*:[^;{}]*(?:calc|clamp|env)\([^;{}]*;?", "", css_body, flags=re.IGNORECASE)
+        # Remove custom property declarations (--foo: ...;)
+        css_body = re.sub(r"--[a-zA-Z0-9_-]+\s*:[^;{}]*;?", "", css_body)
+        return f"{open_tag}{css_body}{close_tag}"
+
+    cleaned = re.sub(r"(<style\b[^>]*>)([\s\S]*?)(</style>)", _clean_style_block, cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _html_to_pdf_bytes(html_path: Path) -> bytes:
+    """Render HTML/CSS (including JS apps) via headless Chrome/Edge if available, else CSS-sanitized PyMuPDF Story."""
+    chrome_bin = _find_working_chromium()
+    if chrome_bin:
+        try:
+            with tempfile.TemporaryDirectory(prefix="vector_studio_html_") as tmpdir:
+                out_pdf = Path(tmpdir) / "rendered.pdf"
+                file_url = html_path.resolve().as_uri()
+                cmd = [
+                    chrome_bin,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-pdf-header-footer",
+                    "--virtual-time-budget=3000",
+                    f"--print-to-pdf={out_pdf}",
+                    file_url,
+                ]
+                if platform.system().lower() == "linux":
+                    cmd.insert(2, "--no-sandbox")
+                proc = subprocess.run(cmd, capture_output=True, timeout=25)
+                if proc.returncode != 0 or not out_pdf.exists():
+                    # Retry with legacy --headless flag for chrome-headless-shell
+                    cmd[1] = "--headless"
+                    proc = subprocess.run(cmd, capture_output=True, timeout=25)
+                if proc.returncode == 0 and out_pdf.exists() and out_pdf.stat().st_size > 200:
+                    return out_pdf.read_bytes()
+        except Exception:
+            pass
+
+    raw_html = html_path.read_text(encoding="utf-8", errors="replace")
+    has_own_style = bool(re.search(r"<style\b", raw_html, re.IGNORECASE))
+    sanitized = _sanitize_html_for_story(raw_html)
+    css = "body { font-family: sans-serif; margin: 0; }" if has_own_style else _DOC_BASE_CSS
+    return _render_html_to_pdf_bytes(sanitized, base_dir=html_path.parent, user_css=css)
+
+
 def open_as_pdf(file_path: str) -> pymupdf.Document:
     p = Path(file_path)
     ext = p.suffix.lower()
@@ -647,10 +804,7 @@ def open_as_pdf(file_path: str) -> pymupdf.Document:
         raw_doc.close()
         return pymupdf.open("pdf", pdf_bytes)
     if ext in (".html", ".htm"):
-        html_text = p.read_text(encoding="utf-8", errors="replace")
-        has_own_style = bool(re.search(r"<style\b", html_text, re.IGNORECASE))
-        css = "body { font-family: sans-serif; margin: 0; }" if has_own_style else _DOC_BASE_CSS
-        pdf_bytes = _render_html_to_pdf_bytes(html_text, base_dir=p.parent, user_css=css)
+        pdf_bytes = _html_to_pdf_bytes(p)
         return pymupdf.open("pdf", pdf_bytes)
     if ext in (".md", ".markdown"):
         md_text = p.read_text(encoding="utf-8", errors="replace")
@@ -730,7 +884,81 @@ def classify_text_role(text: str, size: float, bold: bool, bbox: list[float], pa
     return "text"
 
 
-def extract_text_elements(page: pymupdf.Page, pix: pymupdf.Pixmap, scale: float) -> list[dict[str, Any]]:
+_LIST_ITEM_RE = re.compile(r"^(?:[•·▪◦‣⁃–—\-*]|\d+[.)]|[a-zA-Z][.)])\s+")
+
+
+def _dominant_span_style(rich_spans: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pick the representative text style (weighted by character length across identical style tuples)."""
+    buckets: dict[tuple[str, float, bool, bool, str], tuple[int, dict[str, Any]]] = {}
+    for sp in rich_spans:
+        length = max(1, int(sp["end"]) - int(sp["start"]))
+        key = (
+            str(sp["fontName"]),
+            round(float(sp["fontSize"]), 1),
+            bool(sp["bold"]),
+            bool(sp["italic"]),
+            str(sp["color"]),
+        )
+        prev_len, prev_sp = buckets.get(key, (0, sp))
+        buckets[key] = (prev_len + length, prev_sp)
+    best = max(buckets.values(), key=lambda pair: pair[0])[1]
+    return best
+
+
+def _should_merge_paragraph_lines(prev_item: dict[str, Any], cur_item: dict[str, Any], page_w: float) -> bool:
+    """Determine whether two consecutive lines in the same block belong to one wrapped prose paragraph."""
+    if abs(float(prev_item["angle"])) >= 1.0 or abs(float(cur_item["angle"])) >= 1.0:
+        return False
+
+    pb = prev_item["bbox"]
+    cb = cur_item["bbox"]
+    prev_w = pb[2] - pb[0]
+    cur_w = cb[2] - cb[0]
+    prev_fs = max(1.0, float(prev_item["fontSize"]))
+    cur_fs = max(1.0, float(cur_item["fontSize"]))
+
+    # Must have similar body font size (never merge heading into body paragraph)
+    if max(prev_fs, cur_fs) / min(prev_fs, cur_fs) > 1.15:
+        return False
+
+    # Normal prose line leading (not a separate paragraph separated by blank gap, not same-row columns)
+    gap_y = cb[1] - pb[3]
+    if gap_y < -2.5 or gap_y > max(prev_fs * 0.95, 9.0):
+        return False
+    # Must be genuinely on the next line below, not side-by-side
+    if cb[1] <= pb[1] + prev_fs * 0.45:
+        return False
+
+    # Never merge a new bullet / numbered list item into the previous line
+    cur_txt = str(cur_item["text"]).strip()
+    if _LIST_ITEM_RE.match(cur_txt):
+        return False
+
+    # Don't merge purely bold short headings into regular body prose
+    prev_all_bold = all(sp["bold"] for sp in prev_item.get("_spans", [])) if prev_item.get("_spans") else prev_item["bold"]
+    cur_all_bold = all(sp["bold"] for sp in cur_item.get("_spans", [])) if cur_item.get("_spans") else cur_item["bold"]
+    if prev_all_bold and not cur_all_bold and prev_w < page_w * 0.58:
+        return False
+
+    # Require previous line to look like a real wrapped prose line (keeps plot legends, bar labels, and short ticks separate!)
+    min_prose_w = max(145.0, min(220.0, page_w * 0.34))
+    if not prev_item.get("_isParagraph") and prev_w < min_prose_w:
+        return False
+
+    # Check horizontal alignment: left-aligned, hanging-indent list continuation, or centered wide lines
+    left_aligned = abs(cb[0] - pb[0]) <= max(8.0, prev_fs * 0.85)
+    prev_is_list = bool(_LIST_ITEM_RE.match(str(prev_item["text"]).strip()))
+    hanging_indent = prev_is_list and 0.0 <= (cb[0] - pb[0]) <= 26.0
+    prev_cx = (pb[0] + pb[2]) * 0.5
+    cur_cx = (cb[0] + cb[2]) * 0.5
+    centered_prose = abs(cur_cx - prev_cx) <= 10.0 and prev_w >= 140.0 and cur_w >= 40.0
+    if not (left_aligned or hanging_indent or centered_prose):
+        return False
+
+    return True
+
+
+def extract_text_elements(page: pymupdf.Page, pix: pymupdf.Pixmap | None, scale: float) -> list[dict[str, Any]]:
     raw_dict = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
     pr = page.rect
     items: list[dict[str, Any]] = []
@@ -738,6 +966,7 @@ def extract_text_elements(page: pymupdf.Page, pix: pymupdf.Pixmap, scale: float)
     for block in raw_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
+        block_line_items: list[dict[str, Any]] = []
         for line in block.get("lines", []):
             spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
             if not spans:
@@ -750,53 +979,136 @@ def extract_text_elements(page: pymupdf.Page, pix: pymupdf.Pixmap, scale: float)
                 prev = groups[-1][-1]
                 prev_box = prev["bbox"]
                 cur_box = s["bbox"]
-                same_size = abs(prev["size"] - s["size"]) <= max(0.8, prev["size"] * 0.15)
+                min_sz = max(1.0, min(float(prev["size"]), float(s["size"])))
+                max_sz = max(float(prev["size"]), float(s["size"]))
+                # Symmetric size check so inline 9pt <code> inside 10.5pt prose never splits mid-sentence!
+                same_size = (max_sz / min_sz) <= 1.35 or abs(max_sz - min_sz) <= 2.2
                 gap = cur_box[0] - prev_box[2]
-                max_gap = max(prev["size"] * 1.1, 5.0)
+                max_gap = max(max_sz * 1.15, 7.0)
                 vert_overlap = min(prev_box[3], cur_box[3]) - max(prev_box[1], cur_box[1]) > 0
-                if same_size and vert_overlap and -2.0 <= gap <= max_gap:
+                if same_size and vert_overlap and -2.5 <= gap <= max_gap:
                     groups[-1].append(s)
                 else:
                     groups.append([s])
 
             angle = line_angle_deg(line.get("dir", (1.0, 0.0)))
+            line_chunks: list[dict[str, Any]] = []
             for grp in groups:
                 parts: list[str] = []
+                rich_spans: list[dict[str, Any]] = []
+                cur_pos = 0
                 for idx, sp in enumerate(grp):
                     txt = sp["text"]
                     if idx > 0:
                         prev_sp = grp[idx - 1]
                         gap = sp["bbox"][0] - prev_sp["bbox"][2]
-                        if gap > prev_sp["size"] * 0.18 and not parts[-1].endswith(" ") and not txt.startswith(" "):
+                        if gap > prev_sp["size"] * 0.16 and parts and not parts[-1].endswith(" ") and not txt.startswith(" "):
                             parts.append(" ")
+                            if rich_spans:
+                                rich_spans[-1]["end"] += 1
+                            cur_pos += 1
+                    span_start = cur_pos
                     parts.append(txt)
-                full_text = "".join(parts).strip()
+                    cur_pos += len(txt)
+                    fn = str(sp.get("font", ""))
+                    fl = int(sp.get("flags", 0))
+                    rich_spans.append(
+                        {
+                            "start": span_start,
+                            "end": cur_pos,
+                            "fontName": fn,
+                            "fontSize": round(float(sp["size"]), 2),
+                            "bold": is_bold_font(fn, fl),
+                            "italic": is_italic_font(fn, fl),
+                            "color": rgb_int_to_hex(int(sp.get("color", 0))),
+                        }
+                    )
+
+                raw_joined = "".join(parts)
+                lead_trim = len(raw_joined) - len(raw_joined.lstrip())
+                full_text = raw_joined.strip()
                 if not full_text:
                     continue
+                if lead_trim > 0 or len(full_text) != len(raw_joined):
+                    adj_spans: list[dict[str, Any]] = []
+                    max_end = len(full_text)
+                    for rs in rich_spans:
+                        ns = max(0, rs["start"] - lead_trim)
+                        ne = min(max_end, rs["end"] - lead_trim)
+                        if ne > ns:
+                            adj_spans.append({**rs, "start": ns, "end": ne})
+                    rich_spans = adj_spans
 
                 x0 = min(sp["bbox"][0] for sp in grp)
                 y0 = min(sp["bbox"][1] for sp in grp)
                 x1 = max(sp["bbox"][2] for sp in grp)
                 y1 = max(sp["bbox"][3] for sp in grp)
-                primary = max(grp, key=lambda sp: len(sp["text"].strip()))
-                origin = primary.get("origin", [x0, y1])
+                dom = _dominant_span_style(rich_spans)
+                # Use the first span's baseline for horizontal origin so multi-span lines align accurately
+                first_origin = grp[0].get("origin", [x0, y1])
                 bbox = [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
                 rect = pymupdf.Rect(x0, y0, x1, y1)
                 bg = sample_bg_color(page, rect, pix, scale)
-                items.append(
+                line_chunks.append(
                     {
                         "text": full_text,
                         "bbox": bbox,
-                        "origin": [round(float(origin[0]), 2), round(float(origin[1]), 2)],
-                        "fontSize": round(float(primary["size"]), 2),
-                        "fontName": str(primary.get("font", "")),
-                        "bold": is_bold_font(str(primary.get("font", "")), int(primary.get("flags", 0))),
-                        "italic": is_italic_font(str(primary.get("font", "")), int(primary.get("flags", 0))),
-                        "color": rgb_int_to_hex(int(primary.get("color", 0))),
+                        "origin": [round(float(x0), 2), round(float(first_origin[1]), 2)],
+                        "fontSize": dom["fontSize"],
+                        "fontName": dom["fontName"],
+                        "bold": dom["bold"],
+                        "italic": dom["italic"],
+                        "color": dom["color"],
                         "angle": angle,
                         "bgColor": bg,
+                        "_spans": rich_spans,
+                        "_isParagraph": False,
+                        "_lineCount": 1,
+                        "_lineHeight": round(float(dom["fontSize"]) * 1.32, 2),
+                        "_lineWidth": round(x1 - x0, 2),
+                        "_lastOriginY": float(first_origin[1]),
                     }
                 )
+
+            # Merge consecutive wrapped prose lines (including across artificial MuPDF block splits!)
+            target_list = block_line_items if block_line_items else items
+            if len(line_chunks) == 1 and target_list and _should_merge_paragraph_lines(target_list[-1], line_chunks[0], pr.width):
+                prev_it = target_list[-1]
+                cur_it = line_chunks[0]
+                join_sep = "" if (prev_it["text"].endswith("-") and cur_it["text"][:1].isalpha()) else " "
+                offset = len(prev_it["text"]) + len(join_sep)
+                if join_sep and prev_it["_spans"]:
+                    prev_it["_spans"][-1]["end"] += len(join_sep)
+                prev_it["text"] = prev_it["text"] + join_sep + cur_it["text"]
+                for rs in cur_it["_spans"]:
+                    prev_it["_spans"].append({**rs, "start": rs["start"] + offset, "end": rs["end"] + offset})
+
+                pb = prev_it["bbox"]
+                cb = cur_it["bbox"]
+                nx0, ny0 = min(pb[0], cb[0]), min(pb[1], cb[1])
+                nx1, ny1 = max(pb[2], cb[2]), max(pb[3], cb[3])
+                prev_it["bbox"] = [round(nx0, 2), round(ny0, 2), round(nx1, 2), round(ny1, 2)]
+                step_y = cur_it["_lastOriginY"] - prev_it["_lastOriginY"]
+                prev_cnt = prev_it["_lineCount"]
+                if step_y > 2.0:
+                    if prev_cnt == 1:
+                        prev_it["_lineHeight"] = round(step_y, 2)
+                    else:
+                        prev_it["_lineHeight"] = round((prev_it["_lineHeight"] * (prev_cnt - 1) + step_y) / prev_cnt, 2)
+                prev_it["_lineCount"] = prev_cnt + 1
+                prev_it["_lastOriginY"] = cur_it["_lastOriginY"]
+                prev_it["_isParagraph"] = True
+                prev_it["_lineWidth"] = round(nx1 - nx0, 2)
+                dom = _dominant_span_style(prev_it["_spans"])
+                prev_it["fontSize"] = dom["fontSize"]
+                prev_it["fontName"] = dom["fontName"]
+                prev_it["bold"] = dom["bold"]
+                prev_it["italic"] = dom["italic"]
+                prev_it["color"] = dom["color"]
+            else:
+                block_line_items.extend(line_chunks)
+
+        items.extend(block_line_items)
 
     sizes = sorted(it["fontSize"] for it in items)
     median_size = sizes[len(sizes) // 2] if sizes else 8.0
@@ -1084,41 +1396,106 @@ def extract_page_embedded_fonts(src_doc: pymupdf.Document, page_index: int) -> l
     return fonts
 
 
+def _norm_font_key(font_name: str) -> str:
+    clean = _strip_subset_prefix(font_name or "").lower()
+    return re.sub(r"[\s\-_]+", "", clean)
+
+
+def _font_family(font_name: str | None) -> str:
+    key = _norm_font_key(font_name or "")
+    if not key:
+        return "sans"
+    if any(k in key for k in ("mono", "cour", "consol", "menlo", "fira", "code", "fixed", "cmtt", "cascadia", "inconsolata", "jetbrains", "hack", "typewriter")):
+        return "mono"
+    if any(k in key for k in ("serif", "times", "tiro", "tibo", "tiit", "tibi", "georgia", "garamond", "palatino", "cambria", "cmr", "lmroman", "charter", "minion", "baskerville", "nimbusroman", "bookman", "century", "stix")):
+        return "serif"
+    return "sans"
+
+
 def _select_embedded_candidates(
     embedded_fonts: list[tuple[str, pymupdf.Font]],
     font_name: str | None,
     bold: bool,
     italic: bool,
 ) -> list[pymupdf.Font]:
-    """Order extracted embedded PDF fonts by how closely they match the target font name & bold/italic style."""
+    """Order extracted embedded PDF fonts by normalized name, font family (mono/serif/sans), and bold/italic style."""
     if not embedded_fonts:
         return []
-    target_clean = _strip_subset_prefix(font_name or "").lower()
-    target_base = target_clean.split("-")[0] if target_clean else ""
+    target_key = _norm_font_key(font_name or "")
+    target_fam = _font_family(font_name) if font_name else None
+    target_root = re.sub(r"(regular|roman|book|medium|normal|bold|italic|oblique|slant|semibold|demi|light|black|heavy)+$", "", target_key)
 
     scored: list[tuple[int, pymupdf.Font]] = []
     for name, fobj in embedded_fonts:
         low = name.lower()
+        key = _norm_font_key(name)
+        fam = _font_family(name)
+        # Never let a sans font hijack a monospace or serif font (or vice versa)
+        if target_fam is not None and fam != target_fam:
+            continue
         f_bold = any(k in low for k in ("bold", "black", "heavy", "semibold", "demi"))
         f_ital = any(k in low for k in ("italic", "oblique", "slant"))
-        score = 0
-        if target_clean and low == target_clean and f_bold == bold and f_ital == italic:
+        if f_bold != bold or f_ital != italic:
+            continue
+        score = 60
+        if target_key and key == target_key:
+            score += 200
+        elif target_root and len(target_root) >= 3 and key.startswith(target_root):
             score += 100
-        elif target_base and low.startswith(target_base):
-            score += 40
-        if f_bold == bold:
-            score += 30
-        if f_ital == italic:
-            score += 30
-        if f_bold == bold and f_ital == italic:
-            scored.append((score, fobj))
+        scored.append((score, fobj))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [fobj for _, fobj in scored]
 
 
-@lru_cache(maxsize=8)
-def _choose_font_pair(bold: bool, italic: bool) -> tuple[pymupdf.Font, pymupdf.Font, pymupdf.Font]:
+@lru_cache(maxsize=24)
+def _choose_font_pair(bold: bool, italic: bool, family: str = "sans") -> tuple[pymupdf.Font, pymupdf.Font, pymupdf.Font]:
+    if family == "mono":
+        if bold and italic:
+            primary_code, fallback_code = "cobi", "cascadiab"
+        elif bold:
+            primary_code, fallback_code = "cobo", "cascadiab"
+        elif italic:
+            primary_code, fallback_code = "coit", "cascadia"
+        else:
+            primary_code, fallback_code = "cour", "cascadia"
+        try:
+            primary = pymupdf.Font(primary_code)
+        except Exception:
+            primary = pymupdf.Font("cour")
+        try:
+            mono = pymupdf.Font(fallback_code)
+        except Exception:
+            mono = primary
+        try:
+            fallback = pymupdf.Font("math")
+        except Exception:
+            fallback = mono
+        return primary, mono, fallback
+
+    if family == "serif":
+        if bold and italic:
+            primary_code = "tibi"
+        elif bold:
+            primary_code = "tibo"
+        elif italic:
+            primary_code = "tiit"
+        else:
+            primary_code = "tiro"
+        try:
+            primary = pymupdf.Font(primary_code)
+        except Exception:
+            primary = pymupdf.Font("tiro")
+        try:
+            fallback = pymupdf.Font("math")
+        except Exception:
+            fallback = pymupdf.Font("notos")
+        try:
+            mono = pymupdf.Font("notosbo" if bold else "notos")
+        except Exception:
+            mono = fallback
+        return primary, fallback, mono
+
     if bold and italic:
         primary_code = "notosbi"
     elif bold:
@@ -1216,10 +1593,11 @@ def draw_unicode_text(
     embedded_candidates: list[pymupdf.Font] | None = None,
     align: str = "left",
     align_box: tuple[float, float] | None = None,
+    font_name: str | None = None,
 ) -> None:
     if not text:
         return
-    primary, fallback, mono = _choose_font_pair(bold, italic)
+    primary, fallback, mono = _choose_font_pair(bold, italic, _font_family(font_name))
     rgb = hex_to_rgb_tuple(color_hex)
     pr = page.rect
     base_ox, base_oy = float(origin[0]), float(origin[1])
@@ -1269,6 +1647,258 @@ def draw_unicode_text(
         tw.write_text(page, color=rgb)
 
 
+def _find_matching_orig_text(orig_texts: list[dict[str, Any]], op: dict[str, Any]) -> dict[str, Any] | None:
+    op_id = op.get("id")
+    if op_id:
+        for t in orig_texts:
+            if t.get("id") == op_id:
+                return t
+    b = op.get("bbox")
+    if b and len(b) == 4:
+        r = pymupdf.Rect(b)
+        best, best_iou = None, 0.0
+        for t in orig_texts:
+            tr = pymupdf.Rect(t["bbox"])
+            inter = r & tr
+            if inter.is_empty:
+                continue
+            union = r.get_area() + tr.get_area() - inter.get_area()
+            iou = inter.get_area() / max(1e-6, union)
+            if iou > best_iou:
+                best_iou, best = iou, t
+        if best_iou >= 0.65:
+            return best
+    return None
+
+
+def _build_styled_runs_for_edit(
+    orig_el: dict[str, Any],
+    new_text: str,
+    op: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Map new_text onto orig_el's per-character span styles via difflib, applying explicit Inspector overrides."""
+    orig_text = str(orig_el.get("text", ""))
+    spans = orig_el.get("_spans") or []
+    default_style = {
+        "fontName": str(orig_el.get("fontName", "")),
+        "fontSize": float(orig_el.get("fontSize", 10.0)),
+        "bold": bool(orig_el.get("bold", False)),
+        "italic": bool(orig_el.get("italic", False)),
+        "color": str(orig_el.get("color", "#111111")),
+    }
+
+    # Build per-character style table for orig_text
+    n_orig = len(orig_text)
+    char_styles: list[dict[str, Any]] = [default_style] * max(1, n_orig)
+    for sp in spans:
+        st = {
+            "fontName": str(sp.get("fontName", default_style["fontName"])),
+            "fontSize": float(sp.get("fontSize", default_style["fontSize"])),
+            "bold": bool(sp.get("bold", default_style["bold"])),
+            "italic": bool(sp.get("italic", default_style["italic"])),
+            "color": str(sp.get("color", default_style["color"])),
+        }
+        s0 = max(0, min(n_orig, int(sp["start"])))
+        s1 = max(s0, min(n_orig, int(sp["end"])))
+        for idx in range(s0, s1):
+            char_styles[idx] = st
+
+    # Check which properties the user explicitly changed in the Inspector
+    op_size = float(op.get("fontSize", default_style["fontSize"]))
+    orig_size = max(1.0, float(orig_el.get("fontSize", op_size)))
+    size_scale = (op_size / orig_size) if abs(op_size - orig_size) >= 0.25 else 1.0
+    user_color = str(op.get("color", default_style["color"]))
+    override_color = user_color.lower() != str(orig_el.get("color", "")).lower()
+    override_bold = bool(op.get("bold", default_style["bold"])) != bool(orig_el.get("bold", False))
+    override_italic = bool(op.get("italic", default_style["italic"])) != bool(orig_el.get("italic", False))
+    target_bold = bool(op.get("bold", False))
+    target_italic = bool(op.get("italic", False))
+
+    def _apply_overrides(st: dict[str, Any]) -> dict[str, Any]:
+        out = dict(st)
+        if abs(size_scale - 1.0) > 1e-3:
+            out["fontSize"] = round(max(3.0, st["fontSize"] * size_scale), 2)
+        if override_color:
+            out["color"] = user_color
+        if override_bold:
+            out["bold"] = target_bold
+        if override_italic:
+            out["italic"] = target_italic
+        return out
+
+    # Diff orig_text -> new_text to preserve every unchanged span's formatting and inherit style on edits!
+    sm = difflib.SequenceMatcher(None, orig_text, new_text, autojunk=False)
+    new_char_styles: list[dict[str, Any]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i1, i2):
+                new_char_styles.append(_apply_overrides(char_styles[min(k, len(char_styles) - 1)]))
+        elif tag == "replace":
+            # Inherit the dominant/first style of the replaced original slice
+            rep_slice = char_styles[i1 : min(i2, len(char_styles))] or [default_style]
+            base_st = _apply_overrides(rep_slice[0])
+            for _ in range(j2 - j1):
+                new_char_styles.append(base_st)
+        elif tag == "insert":
+            ref_idx = i1 - 1 if i1 > 0 else min(i1, len(char_styles) - 1)
+            base_st = _apply_overrides(char_styles[max(0, ref_idx)])
+            for _ in range(j2 - j1):
+                new_char_styles.append(base_st)
+
+    # Collapse adjacent characters with identical styles into compact runs
+    runs: list[dict[str, Any]] = []
+    for ch, st in zip(new_text, new_char_styles):
+        if (
+            runs
+            and runs[-1]["fontName"] == st["fontName"]
+            and runs[-1]["fontSize"] == st["fontSize"]
+            and runs[-1]["bold"] == st["bold"]
+            and runs[-1]["italic"] == st["italic"]
+            and runs[-1]["color"] == st["color"]
+        ):
+            runs[-1]["text"] += ch
+        else:
+            runs.append({**st, "text": ch})
+    return runs
+
+
+def draw_rich_text(
+    page: pymupdf.Page,
+    origin: tuple[float, float],
+    styled_runs: list[dict[str, Any]],
+    embedded_fonts: list[tuple[str, pymupdf.Font]],
+    align: str = "left",
+    align_box: tuple[float, float] | None = None,
+    wrap_width: float | None = None,
+    line_height: float | None = None,
+) -> None:
+    """Render mixed-style text (bold/italic/mono/colors/sizes) with optional word-wrapping for paragraphs."""
+    if not styled_runs:
+        return
+    pr = page.rect
+    base_ox, base_oy = float(origin[0]), float(origin[1])
+
+    # Resolve font objects for a styled chunk
+    def _resolve_glyph_runs(run: dict[str, Any], text_piece: str) -> list[tuple[pymupdf.Font, str, float, str]]:
+        fn = run["fontName"]
+        fs = float(run["fontSize"])
+        b = bool(run["bold"])
+        it = bool(run["italic"])
+        col = str(run["color"])
+        emb = _select_embedded_candidates(embedded_fonts, fn, b, it)
+        primary, fallback, mono = _choose_font_pair(b, it, _font_family(fn))
+        return [(fobj, rt, fs, col) for fobj, rt in _split_font_runs(text_piece, emb, primary, fallback, mono)]
+
+    def _measure_piece(piece_runs: list[tuple[pymupdf.Font, str, float, str]]) -> float:
+        return sum(f.text_length(rt, fontsize=fs) for f, rt, fs, _ in piece_runs)
+
+    # Split styled_runs on explicit '\n' into hard lines
+    hard_lines: list[list[dict[str, Any]]] = [[]]
+    for run in styled_runs:
+        parts = run["text"].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                hard_lines.append([])
+            if part:
+                hard_lines[-1].append({**run, "text": part})
+
+    # Convert each hard line into visual lines (word-wrapping if wrap_width is set)
+    visual_lines: list[list[tuple[pymupdf.Font, str, float, str]]] = []
+    for hline in hard_lines:
+        if not hline:
+            visual_lines.append([])
+            continue
+        if wrap_width is None or wrap_width <= 20.0:
+            glyphs: list[tuple[pymupdf.Font, str, float, str]] = []
+            for r in hline:
+                glyphs.extend(_resolve_glyph_runs(r, r["text"]))
+            visual_lines.append(glyphs)
+            continue
+
+        # Tokenize into alternating non-space word tokens and space tokens, preserving styles inside mixed-style words
+        tokens: list[tuple[bool, list[tuple[pymupdf.Font, str, float, str]], float]] = []
+        cur_word: list[tuple[pymupdf.Font, str, float, str]] = []
+        cur_is_space: bool | None = None
+
+        def _flush_tok() -> None:
+            nonlocal cur_word, cur_is_space
+            if cur_word and cur_is_space is not None:
+                tokens.append((cur_is_space, cur_word, _measure_piece(cur_word)))
+            cur_word = []
+            cur_is_space = None
+
+        for r in hline:
+            for seg in re.findall(r"\s+|\S+", r["text"]):
+                is_sp = seg.isspace()
+                if cur_is_space is not None and is_sp != cur_is_space:
+                    _flush_tok()
+                cur_is_space = is_sp
+                cur_word.extend(_resolve_glyph_runs(r, seg))
+        _flush_tok()
+
+        cur_line: list[tuple[pymupdf.Font, str, float, str]] = []
+        cur_w = 0.0
+        max_w = wrap_width * 1.03
+        for is_sp, seg_glyphs, seg_w in tokens:
+            if not cur_line and is_sp:
+                continue
+            if cur_line and not is_sp and (cur_w + seg_w > max_w):
+                # Trim trailing spaces on wrapped line
+                while cur_line and cur_line[-1][1].isspace():
+                    cur_line.pop()
+                visual_lines.append(cur_line)
+                cur_line = list(seg_glyphs)
+                cur_w = seg_w
+            else:
+                cur_line.extend(seg_glyphs)
+                cur_w += seg_w
+        if cur_line:
+            while cur_line and cur_line[-1][1].isspace():
+                cur_line.pop()
+            if cur_line:
+                visual_lines.append(cur_line)
+
+    max_fs = max(float(r["fontSize"]) for r in styled_runs)
+    step_y = float(line_height) if (line_height and line_height > 2.0) else max_fs * 1.32
+
+    # Group TextWriters by RGB color so multi-colored rich paragraphs render cleanly
+    writers: dict[str, pymupdf.TextWriter] = {}
+    for line_idx, vline in enumerate(visual_lines):
+        if not vline:
+            continue
+        line_w = _measure_piece(vline)
+        ox = base_ox
+        oy = base_oy + line_idx * step_y
+
+        if align_box is not None and align in ("center", "right"):
+            box_l, box_r = align_box
+            if align == "center":
+                ox = (box_l + box_r) * 0.5 - line_w * 0.5
+            else:
+                ox = box_r - line_w
+        elif align_box is None and align in ("center", "right"):
+            if align == "center":
+                ox = base_ox - line_w * 0.5
+            else:
+                ox = base_ox - line_w
+
+        max_x = max(pr.x0 + 1.0, pr.x1 - line_w - 1.0)
+        ox = max(pr.x0 + 1.0, min(ox, max_x))
+        oy = max(pr.y0 + max_fs * 0.85, min(oy, pr.y1 - 1.0))
+
+        cur_pos = pymupdf.Point(ox, oy)
+        for font_obj, run_text, fs, col_hex in vline:
+            tw = writers.get(col_hex)
+            if tw is None:
+                tw = pymupdf.TextWriter(pr, color=hex_to_rgb_tuple(col_hex))
+                writers[col_hex] = tw
+            res = tw.append(cur_pos, run_text, font=font_obj, fontsize=fs)
+            cur_pos = res[1]
+
+    for col_hex, tw in writers.items():
+        tw.write_text(page, color=hex_to_rgb_tuple(col_hex))
+
+
 def apply_operations_to_page(
     src_doc: pymupdf.Document,
     dst_doc: pymupdf.Document,
@@ -1276,6 +1906,7 @@ def apply_operations_to_page(
     operations: list[dict[str, Any]],
     dst_page_index: int | None = None,
     embedded_fonts: list[tuple[str, pymupdf.Font]] | None = None,
+    orig_texts: list[dict[str, Any]] | None = None,
 ) -> None:
     """Apply graphic/region and text edits losslessly on dst_doc[dst_page_index], sourcing clips from untouched src_doc."""
     target_idx = src_page_index if dst_page_index is None else dst_page_index
@@ -1369,21 +2000,22 @@ def apply_operations_to_page(
             else:
                 page.show_pdf_page(dst_rect, src_doc, src_page_index, clip=src_rect)
 
-    # 2. Text deletions and edits (redact ONLY text, preserving ALL underlying plot lines & images!)
+    # 2. Text deletions and edits (redact ONLY text with fill=False so backgrounds, code pills, banners & plot lines stay 100% intact!)
     if text_deletes or text_edits:
         for op in text_deletes + text_edits:
             b = op["bbox"]
             rect = pymupdf.Rect(b[0] - 0.3, b[1] - 0.3, b[2] + 0.3, b[3] + 0.3)
-            fill = hex_to_rgb_tuple(op.get("bgColor", "#ffffff"))
-            page.add_redact_annot(rect, fill=fill)
+            page.add_redact_annot(rect, fill=False)
         page.apply_redactions(
             images=pymupdf.PDF_REDACT_IMAGE_NONE,
             graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
         )
 
-    # 3. Draw edited text & newly added text using exact embedded PDF fonts first (preserves original appearance!)
+    # 3. Draw edited text & newly added text using exact embedded PDF fonts & rich per-span formatting!
     if embedded_fonts is None:
         embedded_fonts = extract_page_embedded_fonts(src_doc, src_page_index) if (text_edits or text_adds) else []
+    if orig_texts is None and text_edits:
+        orig_texts = extract_text_elements(src_doc[src_page_index], None, 1.0)
 
     for op in text_edits:
         new_text = str(op.get("newText", ""))
@@ -1399,7 +2031,6 @@ def apply_operations_to_page(
         font_name = op.get("fontName")
         origin = op.get("origin")
         b = op["bbox"]
-        emb_candidates = _select_embedded_candidates(embedded_fonts, font_name, bold, italic)
 
         if origin and len(origin) == 2:
             base_x, base_y = float(origin[0]), float(origin[1])
@@ -1410,19 +2041,40 @@ def apply_operations_to_page(
         oy = base_y + dy
         align_box = (float(b[0]) + dx, float(b[2]) + dx) if abs(angle) < 1.0 else None
 
-        draw_unicode_text(
-            page,
-            origin=(ox, oy),
-            text=new_text,
-            fontsize=fontsize,
-            bold=bold,
-            italic=italic,
-            color_hex=str(op.get("color", "#111111")),
-            angle=angle,
-            embedded_candidates=emb_candidates,
-            align=align,
-            align_box=align_box,
-        )
+        orig_el = _find_matching_orig_text(orig_texts or [], op) if abs(angle) < 1.0 else None
+        orig_spans = orig_el.get("_spans", []) if orig_el else []
+        has_rich_or_para = bool(orig_el and (orig_el.get("_isParagraph") or len(orig_spans) > 1))
+
+        if has_rich_or_para and orig_el is not None:
+            styled_runs = _build_styled_runs_for_edit(orig_el, new_text, op)
+            wrap_w = float(orig_el.get("_lineWidth", b[2] - b[0])) if orig_el.get("_isParagraph") else None
+            lh = float(orig_el.get("_lineHeight", fontsize * 1.32))
+            draw_rich_text(
+                page,
+                origin=(ox, oy),
+                styled_runs=styled_runs,
+                embedded_fonts=embedded_fonts,
+                align=align,
+                align_box=align_box,
+                wrap_width=wrap_w,
+                line_height=lh,
+            )
+        else:
+            emb_candidates = _select_embedded_candidates(embedded_fonts, font_name, bold, italic)
+            draw_unicode_text(
+                page,
+                origin=(ox, oy),
+                text=new_text,
+                fontsize=fontsize,
+                bold=bold,
+                italic=italic,
+                color_hex=str(op.get("color", "#111111")),
+                angle=angle,
+                embedded_candidates=emb_candidates,
+                align=align,
+                align_box=align_box,
+                font_name=font_name,
+            )
 
     for op in text_adds:
         txt = str(op.get("text", ""))
@@ -1519,8 +2171,9 @@ def handle_inspect(req: dict[str, Any]) -> dict[str, Any]:
     page = doc[page_index]
     pr = page.rect
     b64, px_w, px_h, scale, pix = render_page_png_base64(page, dpi=dpi)
-    texts = extract_text_elements(page, pix, scale)
-    regions = extract_graphic_elements(page, texts, pix, scale)
+    texts = get_cached_text_elements(doc, doc_key, page_index, pix, scale)
+    pub_texts = _public_text_elements(texts)
+    regions = extract_graphic_elements(page, pub_texts, pix, scale)
     # Warm embedded font cache in background of inspect so the very first edit preview is instant!
     get_cached_embedded_fonts(doc, doc_key, page_index)
     return {
@@ -1531,7 +2184,7 @@ def handle_inspect(req: dict[str, Any]) -> dict[str, Any]:
         "imageWidth": px_w,
         "imageHeight": px_h,
         "imageDataUri": f"data:image/png;base64,{b64}",
-        "texts": texts,
+        "texts": pub_texts,
         "regions": regions,
     }
 
@@ -1601,6 +2254,7 @@ def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
         dst_doc.insert_pdf(src_doc, from_page=page_index, to_page=page_index)
         if non_comment_ops:
             emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, page_index)
+            orig_texts = get_cached_text_elements(src_doc, doc_key, page_index)
             apply_operations_to_page(
                 src_doc,
                 dst_doc,
@@ -1608,6 +2262,7 @@ def handle_preview(req: dict[str, Any]) -> dict[str, Any]:
                 operations=non_comment_ops,
                 dst_page_index=0,
                 embedded_fonts=emb_fonts,
+                orig_texts=orig_texts,
             )
         if has_pins:
             draw_comment_pins(dst_doc[0], operations)
@@ -1665,6 +2320,7 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
                     continue
                 if 0 <= pidx < total_pages and isinstance(ops, list) and ops:
                     emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, pidx)
+                    orig_texts = get_cached_text_elements(src_doc, doc_key, pidx)
                     apply_operations_to_page(
                         src_doc,
                         dst_doc,
@@ -1672,10 +2328,12 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
                         operations=ops,
                         dst_page_index=pidx,
                         embedded_fonts=emb_fonts,
+                        orig_texts=orig_texts,
                     )
         else:
             pidx = max(0, min(page_index, total_pages - 1))
             emb_fonts = get_cached_embedded_fonts(src_doc, doc_key, pidx)
+            orig_texts = get_cached_text_elements(src_doc, doc_key, pidx)
             apply_operations_to_page(
                 src_doc,
                 dst_doc,
@@ -1683,6 +2341,7 @@ def handle_save(req: dict[str, Any]) -> dict[str, Any]:
                 operations=operations,
                 dst_page_index=pidx,
                 embedded_fonts=emb_fonts,
+                orig_texts=orig_texts,
             )
         dst_doc.save(tmp_out, garbage=3, deflate=True)
     except Exception:

@@ -1610,9 +1610,11 @@ export function FigureCanvas({
             const curColor = isEdited ? op.color : t.color;
             const curAlign = isEdited ? (op.align ?? "left") : "left";
             const fontPx = Math.max(10, Math.round(curFontSize * scaleY));
-            const lineH = Math.round(fontPx * 1.25);
+            const lineH = Math.round(fontPx * 1.28);
             const { lineCount, maxChars } = measureMultiline(curText);
-            const estTextPx = Math.max(width + 16, maxChars * fontPx * 0.65 + 24);
+            const isParagraphBox = height > lineH * 1.5;
+            const isMonoFont = /mono|cour|consol|code|menlo|fira|cascadia/i.test(t.fontName || "");
+            const estTextPx = isParagraphBox ? width + 14 : Math.max(width + 16, maxChars * fontPx * 0.65 + 24);
             const boxWidth = Math.min(displayWidth - 8, estTextPx);
             const boxLeft =
               curAlign === "center"
@@ -1620,7 +1622,10 @@ export function FigureCanvas({
                 : curAlign === "right"
                   ? clamp(left + width - boxWidth, 4, Math.max(4, displayWidth - boxWidth - 4))
                   : clamp(left - 2, 4, Math.max(4, displayWidth - boxWidth - 4));
-            const boxHeight = Math.max(height + 6, lineCount * lineH + 10);
+            const wrappedLines = isParagraphBox
+              ? Math.max(lineCount, Math.ceil((curText.length * fontPx * 0.56) / Math.max(40, boxWidth - 10)))
+              : lineCount;
+            const boxHeight = Math.max(height + 6, wrappedLines * lineH + 10);
 
             return (
               <View
@@ -1655,6 +1660,7 @@ export function FigureCanvas({
                     lineHeight: lineH,
                     fontWeight: curBold ? "700" : "400",
                     fontStyle: curItalic ? "italic" : "normal",
+                    ...(isMonoFont ? { fontFamily: "monospace" } : {}),
                     textAlign: curAlign,
                     paddingHorizontal: 4,
                     paddingVertical: 2,
