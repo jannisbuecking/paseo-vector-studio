@@ -12,6 +12,7 @@ import {
   workspaceRecipients,
   type WorkspaceAgentInfo,
 } from "./agent-sync";
+import { ColorPickerRow } from "./color-picker";
 import { setWebCursor } from "./web-gestures";
 
 // Minimal structural DOM typings (tsconfig uses ES2023 without lib.dom)
@@ -115,7 +116,9 @@ interface HtmlElementSnapshot {
   fontWeight: string;
   fontStyle: string;
   display: string;
+  computedDisplay: string;
   transform: string;
+  transition: string;
 }
 
 interface HtmlDomEdit {
@@ -174,11 +177,40 @@ export interface HtmlStudioViewProps {
   onBack?: () => void;
 }
 
-const STANDARD_SWATCHES = [
-  "#000000", "#4b5563", "#9ca3af", "#ffffff",
-  "#dc2626", "#ea580c", "#e69f00", "#16a34a",
-  "#00a087", "#2563eb", "#3c5488", "#7c3aed",
-] as const;
+function normalizeHex6(raw: string): string | null {
+  const s = raw.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/.test(s)) {
+    return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+  }
+  return null;
+}
+
+function extractHtmlColors(html: string | null | undefined): string[] {
+  if (!html) return [];
+  const counts = new Map<string, number>();
+  // Focus on <style> blocks and inline style="" attributes so we capture the page's actual CSS palette
+  const cssSources: string[] = [];
+  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    cssSources.push(m[1]);
+  }
+  for (const m of html.matchAll(/\bstyle=["']([^"']+)["']/gi)) {
+    cssSources.push(m[1]);
+  }
+  const blob = cssSources.join("\n");
+  for (const m of blob.matchAll(/#[0-9a-fA-F]{3,6}\b/g)) {
+    const hex = normalizeHex6(m[0]);
+    if (hex) counts.set(hex, (counts.get(hex) ?? 0) + 1);
+  }
+  for (const m of blob.matchAll(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/gi)) {
+    const hex = rgbCssToHex(m[0]);
+    counts.set(hex, (counts.get(hex) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([hex]) => hex)
+    .slice(0, 18);
+}
 
 function basenameOf(p: string): string {
   const parts = p.split("/");
@@ -367,18 +399,25 @@ function applyEditToElement(el: DomElLike, ed: HtmlDomEdit): void {
     el.style.display = "none";
     return;
   }
-  el.style.display = ed.original.display;
+  const hasMove = Math.abs(ed.dx) >= 0.5 || Math.abs(ed.dy) >= 0.5;
+  // CSS ignores transform on display:inline elements (like <span> / <a>); promote to inline-block when moved!
+  if (hasMove && ed.original.computedDisplay === "inline") {
+    el.style.display = "inline-block";
+  } else {
+    el.style.display = ed.original.display;
+  }
   // NEVER overwrite textContent on container elements that have child tags (preserves pill badges, icons & formatting!)
   if (ed.newText !== undefined && ed.original.isLeaf && (!el.children || el.children.length === 0)) {
     ed.original.textMutated = true;
     el.textContent = ed.newText;
   }
-  if (Math.abs(ed.dx) >= 0.5 || Math.abs(ed.dy) >= 0.5) {
+  if (hasMove) {
     const baseT = ed.original.transform && ed.original.transform !== "none" ? `${ed.original.transform} ` : "";
     el.style.transform = `${baseT}translate(${Math.round(ed.dx)}px, ${Math.round(ed.dy)}px)`;
   } else {
     el.style.transform = ed.original.transform;
   }
+  el.style.transition = ed.original.transition;
   el.style.color = ed.color ?? ed.original.color;
   el.style.backgroundColor = ed.backgroundColor ?? ed.original.backgroundColor;
   el.style.fontSize = ed.fontSizePx !== undefined ? `${ed.fontSizePx}px` : ed.original.fontSize;
@@ -406,6 +445,7 @@ function restoreElementSnapshot(el: DomElLike, snap: HtmlElementSnapshot): void 
   el.style.fontStyle = snap.fontStyle;
   el.style.display = snap.display;
   el.style.transform = snap.transform;
+  el.style.transition = snap.transition;
 }
 
 export function HtmlStudioView({
@@ -437,6 +477,18 @@ export function HtmlStudioView({
   const [sidebarWidth, setSidebarWidth] = useState(210);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<"selected" | "edits">("selected");
+  const [customColors, setCustomColors] = useState<string[]>([]);
+  const addCustomColor = useCallback((hex: string) => {
+    const norm = hex.trim().toLowerCase();
+    setCustomColors((prev) => (prev.includes(norm) ? prev : [...prev.slice(-11), norm]));
+  }, []);
+  const removeCustomColor = useCallback((hex: string) => {
+    const norm = hex.trim().toLowerCase();
+    setCustomColors((prev) => prev.filter((c) => c !== norm));
+  }, []);
+  const clearCustomColors = useCallback(() => {
+    setCustomColors([]);
+  }, []);
 
   const [history, setHistory] = useState<{
     past: HtmlStudioChange[][];
@@ -629,6 +681,7 @@ export function HtmlStudioView({
     const existing = snapshotsBySelectorRef.current.get(selector);
     if (existing) return existing;
     const isLeaf = !el.children || el.children.length === 0;
+    const cs = iframeRef.current?.contentDocument?.defaultView?.getComputedStyle?.(el);
     const snap: HtmlElementSnapshot = {
       text: el.textContent ?? "",
       isLeaf,
@@ -639,7 +692,9 @@ export function HtmlStudioView({
       fontWeight: el.style.fontWeight || "",
       fontStyle: el.style.fontStyle || "",
       display: el.style.display || "",
+      computedDisplay: (cs?.display || "").trim(),
       transform: el.style.transform || "",
+      transition: el.style.transition || "",
     };
     snapshotsBySelectorRef.current.set(selector, snap);
     return snap;
@@ -684,6 +739,7 @@ export function HtmlStudioView({
 
   // Mount live HTML iframe cleanly without re-creating it when switching Browse/Edit/Comment modes!
   const htmlContent = htmlQuery.data?.html ?? null;
+  const htmlColors = useMemo(() => extractHtmlColors(htmlContent), [htmlContent]);
   useEffect(() => {
     const g = globalThis as unknown as { document?: DomDocLike };
     const host = iframeHostRef.current as DomElLike | null;
@@ -795,7 +851,14 @@ export function HtmlStudioView({
           const dy = (ev.clientY ?? 0) - dragState.startY;
           if (!dragState.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
             dragState.moved = true;
-            ensureSnapshotFor(dragState.el, dragState.selector);
+            const snap = ensureSnapshotFor(dragState.el, dragState.selector);
+            // Disable CSS transitions while dragging so logos/buttons track cursor at instant 60 FPS!
+            dragState.el.style.transition = "none";
+            if (snap.computedDisplay === "inline") {
+              dragState.el.style.display = "inline-block";
+            }
+            hoverBox.style.display = "none";
+            hoverLabel.style.display = "none";
           }
           if (dragState.moved) {
             const totalDx = dragState.baseDx + dx;
@@ -837,6 +900,8 @@ export function HtmlStudioView({
         const target = ev.target as DomElLike | null;
         if (!target || isOverlayNode(target) || target === doc.body || target === doc.documentElement) return;
         if (activeInlineEl === target) return;
+        // Block native browser HTML5 image/link ghost-dragging & accidental text selection while dragging!
+        ev.preventDefault();
         const selector = buildCssSelector(target, doc);
         const existing = changesRef.current.find((c): c is HtmlDomEdit => c.kind === "dom_edit" && c.selector === selector);
         dragState = {
@@ -848,6 +913,13 @@ export function HtmlStudioView({
           baseDy: existing?.dy ?? 0,
           moved: false,
         };
+      };
+
+      const onDragStart = (ev: DomEventLike) => {
+        if (modeRef.current !== "browse") {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
       };
 
       const onMouseUp = (ev: DomEventLike) => {
@@ -1074,6 +1146,7 @@ export function HtmlStudioView({
       doc.addEventListener("mousemove", onMouseMove, true);
       doc.addEventListener("mousedown", onMouseDown, true);
       doc.addEventListener("mouseup", onMouseUp, true);
+      doc.addEventListener("dragstart", onDragStart, true);
       doc.addEventListener("click", onClickCapture, true);
       doc.addEventListener("dblclick", onDblClickCapture, true);
       doc.addEventListener("scroll", onScroll, true);
@@ -1086,6 +1159,7 @@ export function HtmlStudioView({
         doc.removeEventListener("mousemove", onMouseMove, true);
         doc.removeEventListener("mousedown", onMouseDown, true);
         doc.removeEventListener("mouseup", onMouseUp, true);
+        doc.removeEventListener("dragstart", onDragStart, true);
         doc.removeEventListener("click", onClickCapture, true);
         doc.removeEventListener("dblclick", onDblClickCapture, true);
         doc.removeEventListener("scroll", onScroll, true);
@@ -1417,31 +1491,6 @@ export function HtmlStudioView({
           </View>
         </View>
 
-        {/* Subtle mode banner when in Edit or Comment mode */}
-        {mode !== "browse" && (
-          <View
-            style={{
-              paddingHorizontal: 12,
-              paddingVertical: 5,
-              backgroundColor: mode === "comment" ? "rgba(245, 158, 11, 0.14)" : "rgba(37, 99, 235, 0.12)",
-              borderBottomWidth: 1,
-              borderColor: theme.colors.border,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600", flex: 1 }}>
-              {mode === "comment"
-                ? "Comment Mode: Click any element on the live page to drop a numbered Agent Comment Pin."
-                : "Edit Mode: Click to select, double-click text to edit inline, or drag elements to move. Switch to Browse to click links & tabs."}
-            </Text>
-            <Pressable style={pill(false)} onPress={() => setMode("browse")}>
-              <Text style={pillText(false)}>Back to Browse</Text>
-            </Pressable>
-          </View>
-        )}
-
         {/* Live Interactive Browser Iframe Host */}
         <View
           ref={iframeHostRef as never}
@@ -1629,22 +1678,17 @@ export function HtmlStudioView({
 
                       <View style={{ gap: 4 }}>
                         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Text color</Text>
-                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-                          {STANDARD_SWATCHES.map((hex) => (
-                            <Pressable
-                              key={`fg_${hex}`}
-                              onPress={() => upsertDomEdit({ color: hex })}
-                              style={{
-                                width: 18,
-                                height: 18,
-                                borderRadius: 9,
-                                backgroundColor: hex,
-                                borderWidth: (selectedDomEdit?.color ?? selectedDom.computedColor) === hex ? 2 : 1,
-                                borderColor: (selectedDomEdit?.color ?? selectedDom.computedColor) === hex ? theme.colors.accent : theme.colors.border,
-                              }}
-                            />
-                          ))}
-                        </View>
+                        <ColorPickerRow
+                          activeColor={selectedDomEdit?.color ?? selectedDom.computedColor}
+                          documentColors={htmlColors}
+                          documentColorsLabel="HTML colors"
+                          customColors={customColors}
+                          onAddCustomColor={addCustomColor}
+                          onRemoveCustomColor={removeCustomColor}
+                          onClearCustomColors={clearCustomColors}
+                          theme={theme}
+                          onSelect={(hex) => upsertDomEdit({ color: hex })}
+                        />
                       </View>
 
                       <View style={{ gap: 4 }}>
