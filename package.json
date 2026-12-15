@@ -2,7 +2,7 @@
   "name": "paseo-vector-studio",
   "private": true,
   "version": "0.1.0",
-  "description": "Visual vector PDF & SVG editor for Paseo with smart snap guides, comment pins, page management, instant vector saving, and 1-click Sync to Agent.",
+  "description": "Visual PDF, SVG, HTML, Markdown & LaTeX editor for Paseo with live browser HTML mode, smart snap guides, comment pins, page management, instant vector saving, and 1-click Sync to Agent.",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

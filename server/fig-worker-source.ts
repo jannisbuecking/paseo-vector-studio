@@ -1,6 +1,6 @@
 // Auto-generated from server/fig_worker.py — do not edit manually.
 export const FIG_WORKER_PY = `#!/usr/bin/env python3
-"""Persistent JSON-lines PDF/SVG inspection and lossless vector patching worker for Paseo Figure Editor."""
+"""Persistent JSON-lines vector inspection and lossless patching worker for Paseo Vector Studio."""
 
 from __future__ import annotations
 
@@ -1602,24 +1602,29 @@ def draw_unicode_text(
     align: str = "left",
     align_box: tuple[float, float] | None = None,
     font_name: str | None = None,
+    underline: bool = False,
+    script: str = "normal",
 ) -> None:
     if not text:
         return
     primary, fallback, mono = _choose_font_pair(bold, italic, _font_family(font_name))
     rgb = hex_to_rgb_tuple(color_hex)
     pr = page.rect
-    base_ox, base_oy = float(origin[0]), float(origin[1])
+    eff_fs = fontsize * 0.68 if script in ("super", "sub") else fontsize
+    script_dy = -fontsize * 0.36 if script == "super" else (fontsize * 0.22 if script == "sub" else 0.0)
+    base_ox, base_oy = float(origin[0]), float(origin[1]) + script_dy
     lines = text.replace("\\r\\n", "\\n").replace("\\r", "\\n").split("\\n")
-    line_height = fontsize * 1.25
+    line_height = eff_fs * 1.25
 
     tw = pymupdf.TextWriter(pr, color=rgb)
     anchor_pos = pymupdf.Point(base_ox, base_oy)
+    underline_segments: list[tuple[float, float, float]] = []
 
     for line_idx, line_text in enumerate(lines):
         if not line_text:
             continue
         runs = _split_font_runs(line_text, embedded_candidates or [], primary, fallback, mono)
-        line_w = sum(f.text_length(rt, fontsize=fontsize) for f, rt in runs)
+        line_w = sum(f.text_length(rt, fontsize=eff_fs) for f, rt in runs)
 
         ox = base_ox
         oy = base_oy + line_idx * line_height
@@ -1641,18 +1646,34 @@ def draw_unicode_text(
             # Prevent horizontal lines from getting silently clipped off page edges
             max_x = max(pr.x0 + 1.0, pr.x1 - line_w - 1.0)
             ox = max(pr.x0 + 1.0, min(ox, max_x))
-            oy = max(pr.y0 + fontsize * 0.85, min(oy, pr.y1 - 1.0))
+            oy = max(pr.y0 + eff_fs * 0.85, min(oy, pr.y1 - 1.0))
 
         cur_pos = pymupdf.Point(ox, oy)
         for font_obj, run_text in runs:
-            res = tw.append(cur_pos, run_text, font=font_obj, fontsize=fontsize)
+            res = tw.append(cur_pos, run_text, font=font_obj, fontsize=eff_fs)
             cur_pos = res[1]
+        if underline and line_w > 0.5:
+            underline_segments.append((ox, oy + eff_fs * 0.14, line_w))
 
     if abs(angle) > 0.5:
         morph = (anchor_pos, pymupdf.Matrix(angle))
         tw.write_text(page, color=rgb, morph=morph)
+        if underline_segments:
+            rad = math.radians(-angle)
+            ca, sa = math.cos(rad), math.sin(rad)
+            uw = max(0.5, eff_fs * 0.075)
+            for ux, uy, ulw in underline_segments:
+                dx0, dy0 = ux - base_ox, uy - base_oy
+                p1 = pymupdf.Point(base_ox + dx0 * ca - dy0 * sa, base_oy + dx0 * sa + dy0 * ca)
+                dx1, dy1 = (ux + ulw) - base_ox, uy - base_oy
+                p2 = pymupdf.Point(base_ox + dx1 * ca - dy1 * sa, base_oy + dx1 * sa + dy1 * ca)
+                page.draw_line(p1, p2, color=rgb, width=uw, overlay=True)
     else:
         tw.write_text(page, color=rgb)
+        if underline_segments:
+            uw = max(0.5, eff_fs * 0.075)
+            for ux, uy, ulw in underline_segments:
+                page.draw_line(pymupdf.Point(ux, uy), pymupdf.Point(ux + ulw, uy), color=rgb, width=uw, overlay=True)
 
 
 def _find_matching_orig_text(orig_texts: list[dict[str, Any]], op: dict[str, Any]) -> dict[str, Any] | None:
@@ -1788,17 +1809,22 @@ def draw_rich_text(
     align_box: tuple[float, float] | None = None,
     wrap_width: float | None = None,
     line_height: float | None = None,
+    underline: bool = False,
+    script: str = "normal",
 ) -> None:
-    """Render mixed-style text (bold/italic/mono/colors/sizes) with optional word-wrapping for paragraphs."""
+    """Render mixed-style text (bold/italic/mono/colors/sizes/underline/super/sub) with optional word-wrapping."""
     if not styled_runs:
         return
     pr = page.rect
-    base_ox, base_oy = float(origin[0]), float(origin[1])
+    max_raw_fs = max(float(r["fontSize"]) for r in styled_runs)
+    script_scale = 0.68 if script in ("super", "sub") else 1.0
+    script_dy = -max_raw_fs * 0.36 if script == "super" else (max_raw_fs * 0.22 if script == "sub" else 0.0)
+    base_ox, base_oy = float(origin[0]), float(origin[1]) + script_dy
 
     # Resolve font objects for a styled chunk (tuple: font, text, fontsize, color, pad_before)
     def _resolve_glyph_runs(run: dict[str, Any], text_piece: str, pad_before: float = 0.0) -> list[tuple[pymupdf.Font, str, float, str, float]]:
         fn = run["fontName"]
-        fs = float(run["fontSize"])
+        fs = float(run["fontSize"]) * script_scale
         b = bool(run["bold"])
         it = bool(run["italic"])
         col = str(run["color"])
@@ -1884,6 +1910,7 @@ def draw_rich_text(
 
     # Group TextWriters by RGB color so multi-colored rich paragraphs render cleanly
     writers: dict[str, pymupdf.TextWriter] = {}
+    underline_segs: list[tuple[float, float, float, float, str]] = []
     for line_idx, vline in enumerate(visual_lines):
         if not vline:
             continue
@@ -1917,9 +1944,21 @@ def draw_rich_text(
                 writers[col_hex] = tw
             res = tw.append(cur_pos, run_text, font=font_obj, fontsize=fs)
             cur_pos = res[1]
+        if underline and line_w > 0.5:
+            line_fs = max(fs for _, _, fs, _, _ in vline)
+            line_col = vline[0][3]
+            underline_segs.append((ox, oy + line_fs * 0.14, line_w, line_fs, line_col))
 
     for col_hex, tw in writers.items():
         tw.write_text(page, color=hex_to_rgb_tuple(col_hex))
+    for ux, uy, ulw, ufs, ucol in underline_segs:
+        page.draw_line(
+            pymupdf.Point(ux, uy),
+            pymupdf.Point(ux + ulw, uy),
+            color=hex_to_rgb_tuple(ucol),
+            width=max(0.5, ufs * 0.075),
+            overlay=True,
+        )
 
 
 def apply_operations_to_page(
@@ -2049,6 +2088,8 @@ def apply_operations_to_page(
         fontsize = float(op.get("fontSize", 8.0))
         bold = bool(op.get("bold", False))
         italic = bool(op.get("italic", False))
+        underline = bool(op.get("underline", False))
+        script = str(op.get("script", "normal") or "normal")
         angle = float(op.get("angle", 0.0))
         align = str(op.get("align", "left"))
         font_name = op.get("fontName")
@@ -2081,6 +2122,8 @@ def apply_operations_to_page(
                 align_box=align_box,
                 wrap_width=wrap_w,
                 line_height=lh,
+                underline=underline,
+                script=script,
             )
         else:
             emb_candidates = _select_embedded_candidates(embedded_fonts, font_name, bold, italic)
@@ -2097,6 +2140,8 @@ def apply_operations_to_page(
                 align=align,
                 align_box=align_box,
                 font_name=font_name,
+                underline=underline,
+                script=script,
             )
 
     for op in text_adds:
@@ -2106,6 +2151,8 @@ def apply_operations_to_page(
         fontsize = float(op.get("fontSize", 10.0))
         bold = bool(op.get("bold", False))
         italic = bool(op.get("italic", False))
+        underline = bool(op.get("underline", False))
+        script = str(op.get("script", "normal") or "normal")
         align = str(op.get("align", "left"))
         x = float(op.get("x", 40.0))
         y = float(op.get("y", 40.0))
@@ -2122,6 +2169,8 @@ def apply_operations_to_page(
             embedded_candidates=emb_candidates,
             align=align,
             align_box=None,
+            underline=underline,
+            script=script,
         )
 
     # 4. Newly inserted vector primitives (arrows, boxes, lines)

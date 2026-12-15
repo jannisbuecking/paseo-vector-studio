@@ -153,7 +153,7 @@ export default function contribute(client: PluginClientContext) {
     addFigureHeaderButtons(client, openEditorPanel),
     client.addSlashCommand({
       name: "vector",
-      description: "Open a PDF or SVG file in Vector Studio (or the most recent file)",
+      description: "Open a PDF, SVG, HTML, Markdown, or LaTeX file in Vector Studio",
       argumentHint: "[path]",
       context: "workspace",
       onSubmit: ({ workspace, args }) => openLatestOrPath(workspace.id, args),
@@ -162,7 +162,7 @@ export default function contribute(client: PluginClientContext) {
       id: "open-vector-studio",
       title: "Open Vector Studio",
       icon: "PenTool",
-      keywords: ["vector", "studio", "pdf", "svg", "figure", "edit", "legend", "label", "fignimble", "slides", "diagram"],
+      keywords: ["vector", "studio", "pdf", "svg", "html", "markdown", "latex", "figure", "edit", "legend", "label", "fignimble", "slides", "diagram"],
       context: "workspace",
       onSelect: ({ workspace }) => openEditorPanel(workspace.id),
     }),

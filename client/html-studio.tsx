@@ -115,6 +115,8 @@ interface HtmlElementSnapshot {
   fontSize: string;
   fontWeight: string;
   fontStyle: string;
+  textDecoration: string;
+  verticalAlign: string;
   display: string;
   computedDisplay: string;
   transform: string;
@@ -135,6 +137,8 @@ interface HtmlDomEdit {
   fontSizePx?: number;
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
+  script?: "normal" | "super" | "sub";
   deleted?: boolean;
   viewContext: string;
   original: HtmlElementSnapshot;
@@ -374,6 +378,8 @@ function buildHtmlAgentPrompt(
         if (ed.fontSizePx !== undefined) parts.push(`font-size → \`${ed.fontSizePx}px\``);
         if (ed.bold !== undefined) parts.push(`font-weight → \`${ed.bold ? "700" : "400"}\``);
         if (ed.italic !== undefined) parts.push(`font-style → \`${ed.italic ? "italic" : "normal"}\``);
+        if (ed.underline !== undefined) parts.push(`text-decoration → \`${ed.underline ? "underline" : "none"}\``);
+        if (ed.script && ed.script !== "normal") parts.push(`vertical-align → \`${ed.script}\` (${ed.script === "super" ? "superscript" : "subscript"})`);
       }
       const ctx = ed.viewContext ? ` · ${ed.viewContext}` : "";
       lines.push(`${idx + 1}. **\`${ed.selector}\`** (\`<${ed.tag}>\`): ${parts.join("; ") || "inspect element"}${ctx}`);
@@ -431,6 +437,17 @@ function applyEditToElement(el: DomElLike, ed: HtmlDomEdit): void {
   } else {
     el.style.fontStyle = ed.original.fontStyle;
   }
+  if (ed.underline !== undefined) {
+    el.style.textDecoration = ed.underline ? "underline" : "none";
+  } else {
+    el.style.textDecoration = ed.original.textDecoration;
+  }
+  if (ed.script === "super" || ed.script === "sub") {
+    el.style.verticalAlign = ed.script;
+    if (ed.fontSizePx === undefined) el.style.fontSize = "0.72em";
+  } else {
+    el.style.verticalAlign = ed.original.verticalAlign;
+  }
 }
 
 function restoreElementSnapshot(el: DomElLike, snap: HtmlElementSnapshot): void {
@@ -443,6 +460,8 @@ function restoreElementSnapshot(el: DomElLike, snap: HtmlElementSnapshot): void 
   el.style.fontSize = snap.fontSize;
   el.style.fontWeight = snap.fontWeight;
   el.style.fontStyle = snap.fontStyle;
+  el.style.textDecoration = snap.textDecoration;
+  el.style.verticalAlign = snap.verticalAlign;
   el.style.display = snap.display;
   el.style.transform = snap.transform;
   el.style.transition = snap.transition;
@@ -691,6 +710,8 @@ export function HtmlStudioView({
       fontSize: el.style.fontSize || "",
       fontWeight: el.style.fontWeight || "",
       fontStyle: el.style.fontStyle || "",
+      textDecoration: el.style.textDecoration || "",
+      verticalAlign: el.style.verticalAlign || "",
       display: el.style.display || "",
       computedDisplay: (cs?.display || "").trim(),
       transform: el.style.transform || "",
@@ -1474,19 +1495,22 @@ export function HtmlStudioView({
                   {isCompact ? `Sync (${changes.length})` : `Sync to Agent (${changes.length})`}
                 </Text>
               </Pressable>
-              <Pressable style={[pill(helpOpen), { paddingHorizontal: 8 }]} onPress={() => setHelpOpen(true)}>
-                <Text style={pillText(helpOpen)}>?</Text>
-              </Pressable>
             </View>
           </View>
 
-          {/* Right-pinned Inspector toggle */}
-          <View style={{ flexShrink: 0 }}>
+          {/* Right-pinned Inspector toggle + Help button right below it */}
+          <View style={{ flexShrink: 0, flexDirection: "column", alignItems: "center", gap: 4 }}>
             <Pressable
               style={[pill(false), { paddingHorizontal: 7 }]}
               onPress={() => setSidebarOpen((v) => !v)}
             >
               <Icon name="PanelRight" size={15} color={sidebarOpen ? theme.colors.foreground : theme.colors.foregroundMuted} />
+            </Pressable>
+            <Pressable
+              style={[pill(helpOpen), { paddingHorizontal: 8, paddingVertical: 3 }]}
+              onPress={() => setHelpOpen(true)}
+            >
+              <Text style={pillText(helpOpen)}>?</Text>
             </Pressable>
           </View>
         </View>
@@ -1672,7 +1696,25 @@ export function HtmlStudioView({
                           style={pill(selectedDomEdit?.italic ?? selectedDom.computedItalic)}
                           onPress={() => upsertDomEdit({ italic: !(selectedDomEdit?.italic ?? selectedDom.computedItalic) })}
                         >
-                          <Text style={pillText(selectedDomEdit?.italic ?? selectedDom.computedItalic)}>I</Text>
+                          <Text style={[pillText(selectedDomEdit?.italic ?? selectedDom.computedItalic), { fontStyle: "italic" }]}>I</Text>
+                        </Pressable>
+                        <Pressable
+                          style={pill(Boolean(selectedDomEdit?.underline))}
+                          onPress={() => upsertDomEdit({ underline: !selectedDomEdit?.underline })}
+                        >
+                          <Text style={[pillText(Boolean(selectedDomEdit?.underline)), { textDecorationLine: "underline" }]}>U</Text>
+                        </Pressable>
+                        <Pressable
+                          style={pill(selectedDomEdit?.script === "super")}
+                          onPress={() => upsertDomEdit({ script: selectedDomEdit?.script === "super" ? "normal" : "super" })}
+                        >
+                          <Text style={pillText(selectedDomEdit?.script === "super")}>x²</Text>
+                        </Pressable>
+                        <Pressable
+                          style={pill(selectedDomEdit?.script === "sub")}
+                          onPress={() => upsertDomEdit({ script: selectedDomEdit?.script === "sub" ? "normal" : "sub" })}
+                        >
+                          <Text style={pillText(selectedDomEdit?.script === "sub")}>x₂</Text>
                         </Pressable>
                       </View>
 

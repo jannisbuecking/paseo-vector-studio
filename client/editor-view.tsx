@@ -677,6 +677,8 @@ function VectorDocumentEditorView({
         fontSize: number;
         bold: boolean;
         italic: boolean;
+        underline: boolean;
+        script: "normal" | "super" | "sub";
         color: string;
         align: TextAlign;
       }>,
@@ -1982,19 +1984,11 @@ function VectorDocumentEditorView({
               >
                 <Text style={pillText(true)}>{isCompact ? `Sync (${totalEditCount})` : `Sync to Agent (${totalEditCount})`}</Text>
               </Pressable>
-              <ToolbarIconBtn
-                tooltip="Help & Shortcuts"
-                style={[pill(helpOpen), { paddingHorizontal: 8 }]}
-                theme={theme}
-                onPress={() => setHelpOpen(true)}
-              >
-                <Text style={pillText(helpOpen)}>?</Text>
-              </ToolbarIconBtn>
             </View>
           </View>
 
-          {/* Right-pinned Inspector toggle: never wraps, always glued to the sidebar edge */}
-          <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center" }}>
+          {/* Right-pinned Inspector toggle + Help button right below it */}
+          <View style={{ flexShrink: 0, flexDirection: "column", alignItems: "center", gap: 4 }}>
             <ToolbarIconBtn
               tooltip={sidebarOpen ? "Hide Inspector" : "Show Inspector"}
               style={[pill(false), { paddingHorizontal: 7, justifyContent: "center", alignItems: "center" }]}
@@ -2006,6 +2000,14 @@ function VectorDocumentEditorView({
                 size={15}
                 color={sidebarOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
               />
+            </ToolbarIconBtn>
+            <ToolbarIconBtn
+              tooltip="Help & Shortcuts"
+              style={[pill(helpOpen), { paddingHorizontal: 8, paddingVertical: 3, justifyContent: "center", alignItems: "center" }]}
+              theme={theme}
+              onPress={() => setHelpOpen(true)}
+            >
+              <Text style={pillText(helpOpen)}>?</Text>
             </ToolbarIconBtn>
           </View>
         </View>
@@ -2262,7 +2264,7 @@ function VectorDocumentEditorView({
                       </Text>
                       <View style={{ flexDirection: "row", gap: 5 }}>
                         <Pressable style={pill(false)} onPress={() => { setSelections([]); setLastMarqueeBbox(null); }}>
-                          <Text style={pillText(false)}>Clear</Text>
+                          <Text style={pillText(false)}>Deselect</Text>
                         </Pressable>
                         <Pressable style={pill(false, "danger")} onPress={handleGroupDelete}>
                           <Text style={pillText(false, "danger")}>Delete All</Text>
@@ -2492,7 +2494,34 @@ function VectorDocumentEditorView({
                               upsertTextEdit(selectedText, { italic: !cur });
                             }}
                           >
-                            <Text style={pillText(selectedTextOp?.kind === "edit_text" ? selectedTextOp.italic : selectedText.italic)}>I</Text>
+                            <Text style={[pillText(selectedTextOp?.kind === "edit_text" ? selectedTextOp.italic : selectedText.italic), { fontStyle: "italic" }]}>I</Text>
+                          </Pressable>
+                          <Pressable
+                            style={pill(Boolean(selectedTextOp?.kind === "edit_text" && selectedTextOp.underline))}
+                            onPress={() => {
+                              const cur = Boolean(selectedTextOp?.kind === "edit_text" && selectedTextOp.underline);
+                              upsertTextEdit(selectedText, { underline: !cur });
+                            }}
+                          >
+                            <Text style={[pillText(Boolean(selectedTextOp?.kind === "edit_text" && selectedTextOp.underline)), { textDecorationLine: "underline" }]}>U</Text>
+                          </Pressable>
+                          <Pressable
+                            style={pill(selectedTextOp?.kind === "edit_text" && selectedTextOp.script === "super")}
+                            onPress={() => {
+                              const isSup = selectedTextOp?.kind === "edit_text" && selectedTextOp.script === "super";
+                              upsertTextEdit(selectedText, { script: isSup ? "normal" : "super" });
+                            }}
+                          >
+                            <Text style={pillText(selectedTextOp?.kind === "edit_text" && selectedTextOp.script === "super")}>x²</Text>
+                          </Pressable>
+                          <Pressable
+                            style={pill(selectedTextOp?.kind === "edit_text" && selectedTextOp.script === "sub")}
+                            onPress={() => {
+                              const isSub = selectedTextOp?.kind === "edit_text" && selectedTextOp.script === "sub";
+                              upsertTextEdit(selectedText, { script: isSub ? "normal" : "sub" });
+                            }}
+                          >
+                            <Text style={pillText(selectedTextOp?.kind === "edit_text" && selectedTextOp.script === "sub")}>x₂</Text>
                           </Pressable>
                         </View>
 
@@ -2717,7 +2746,7 @@ function VectorDocumentEditorView({
                         </Pressable>
                       ))}
                     </View>
-                    <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+                    <View style={{ flexDirection: "row", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                       <Pressable
                         style={pill(false)}
                         onPress={() =>
@@ -2772,6 +2801,58 @@ function VectorDocumentEditorView({
                         }
                       >
                         <Text style={pillText(selectedAddedOp.bold)}>B</Text>
+                      </Pressable>
+                      <Pressable
+                        style={pill(selectedAddedOp.italic)}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, italic: !op.italic } : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={[pillText(selectedAddedOp.italic), { fontStyle: "italic" }]}>I</Text>
+                      </Pressable>
+                      <Pressable
+                        style={pill(Boolean(selectedAddedOp.underline))}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id ? { ...op, underline: !op.underline } : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={[pillText(Boolean(selectedAddedOp.underline)), { textDecorationLine: "underline" }]}>U</Text>
+                      </Pressable>
+                      <Pressable
+                        style={pill(selectedAddedOp.script === "super")}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id
+                                ? { ...op, script: op.script === "super" ? "normal" : "super" }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(selectedAddedOp.script === "super")}>x²</Text>
+                      </Pressable>
+                      <Pressable
+                        style={pill(selectedAddedOp.script === "sub")}
+                        onPress={() =>
+                          commitOps((prev) =>
+                            prev.map((op) =>
+                              op.kind === "add_text" && op.id === selectedAddedOp.id
+                                ? { ...op, script: op.script === "sub" ? "normal" : "sub" }
+                                : op,
+                            ),
+                          )
+                        }
+                      >
+                        <Text style={pillText(selectedAddedOp.script === "sub")}>x₂</Text>
                       </Pressable>
                     </View>
                     <ColorPickerRow

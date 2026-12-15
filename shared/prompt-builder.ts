@@ -170,15 +170,26 @@ function appendOperationsSection(
             parts.push(`change font size ${op.originalFontSize.toFixed(1)} pt → ${op.fontSize.toFixed(1)} pt`);
           }
           lines.push(`${n}. **Edit text:** ${parts.join("; ")}`);
+          const extraStyles = [
+            op.underline ? "underline" : "",
+            op.script === "super" ? "superscript" : op.script === "sub" ? "subscript" : "",
+          ].filter(Boolean);
+          const styleDesc = `${op.bold ? "bold" : "regular"}${op.italic ? " italic" : ""}${extraStyles.length ? ` ${extraStyles.join(" ")}` : ""}`;
           lines.push(
-            `   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt, style: ${op.bold ? "bold" : "regular"}${op.italic ? " italic" : ""}, color ${op.color}, align: ${op.align ?? "left"}`,
+            `   - Original bbox=[${x0.toFixed(1)}, ${y0.toFixed(1)}, ${x1.toFixed(1)}, ${y1.toFixed(1)}] pt, style: ${styleDesc}, color ${op.color}, align: ${op.align ?? "left"}`,
           );
           break;
         }
         case "add_text": {
+          const addExtra = [
+            op.italic ? "italic" : "",
+            op.underline ? "underline" : "",
+            op.script === "super" ? "superscript" : op.script === "sub" ? "subscript" : "",
+          ].filter(Boolean);
+          const addStyle = `${op.bold ? "bold" : "regular"}${addExtra.length ? ` ${addExtra.join(" ")}` : ""}`;
           lines.push(`${n}. **Add new text:** \`${op.text}\``);
           lines.push(
-            `   - Position: (${op.x.toFixed(1)}, ${op.y.toFixed(1)}) pt (normalized x=${((op.x / Math.max(1, widthPt)) * 100).toFixed(1)}%, y=${((op.y / Math.max(1, heightPt)) * 100).toFixed(1)}%), font size ${op.fontSize.toFixed(1)} pt, ${op.bold ? "bold" : "regular"}, color ${op.color}, align: ${op.align ?? "left"}`,
+            `   - Position: (${op.x.toFixed(1)}, ${op.y.toFixed(1)}) pt (normalized x=${((op.x / Math.max(1, widthPt)) * 100).toFixed(1)}%, y=${((op.y / Math.max(1, heightPt)) * 100).toFixed(1)}%), font size ${op.fontSize.toFixed(1)} pt, ${addStyle}, color ${op.color}, align: ${op.align ?? "left"}`,
           );
           break;
         }

@@ -6,6 +6,9 @@ export const bboxSchema = z.tuple([z.number(), z.number(), z.number(), z.number(
 export const textAlignSchema = z.enum(["left", "center", "right"]);
 export type TextAlign = z.infer<typeof textAlignSchema>;
 
+export const textScriptSchema = z.enum(["normal", "super", "sub"]);
+export type TextScript = z.infer<typeof textScriptSchema>;
+
 export const graphicElementTypeSchema = z.enum([
   "legend",
   "bar",
@@ -28,6 +31,8 @@ export const textElementSchema = z.object({
   fontName: z.string(),
   bold: z.boolean(),
   italic: z.boolean(),
+  underline: z.boolean().optional(),
+  script: textScriptSchema.optional(),
   color: z.string(),
   angle: z.number(),
   bgColor: z.string(),
@@ -68,6 +73,8 @@ export const editTextOpSchema = z.object({
   fontName: z.string().optional(),
   bold: z.boolean(),
   italic: z.boolean(),
+  underline: z.boolean().optional(),
+  script: textScriptSchema.optional(),
   color: z.string(),
   angle: z.number(),
   align: textAlignSchema.optional(),
@@ -83,6 +90,8 @@ export const addTextOpSchema = z.object({
   fontSize: z.number(),
   bold: z.boolean(),
   italic: z.boolean(),
+  underline: z.boolean().optional(),
+  script: textScriptSchema.optional(),
   color: z.string(),
   angle: z.number(),
   align: textAlignSchema.optional(),
