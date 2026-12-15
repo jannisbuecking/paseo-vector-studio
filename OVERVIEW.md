@@ -1,16 +1,21 @@
-# Vector Studio for Paseo
+# Vector Studio
 
-Visual editor for **PDF, SVG, HTML, Markdown, and LaTeX** right inside Paseo—built for scientific figures, papers, slide decks, HTML reports, diagrams, and notes, with instant vector PDF export and 1-click **Sync to Agent**.
+Visual editor for PDF, SVG, HTML, Markdown, and LaTeX files inside Paseo. Edit text, vector elements, and live HTML pages directly on the canvas, drop numbered comment pins for your agent, and either save a patched vector PDF immediately or sync structured edits back to your source files.
 
-## What you can do
+## How it works
 
-- **Open any `.pdf` or `.svg`** from the **Vector Studio** workspace header button, the Files tree (**Open with → Vector Studio**), Command Center, or `/vector [path]`.
-- **Edit text inline on the canvas:** double-click any label or heading to type right in place (`Shift+Enter` for multi-line text), align (`Left` / `Center` / `Right`), resize by typing exact `pt`, or recolor while reusing the document's own embedded fonts (with full Latin, Greek/Math, and CJK fallback).
-- **Edit, snap & insert vector elements:** move legends, bars, diagram boxes, error bars, brackets, axes, images, and curves at 60 FPS with **Smart Snap Guides** (`Alt`/`Option` to bypass), multi-select & align, recolor boxes in place, or draw new vector arrows, boxes, and lines and insert workspace `.png`/`.jpg`/`.svg` images.
-- **Visual Agent Comment Pins & Area Boxes (`C`):** click to drop a numbered instruction pin or drag a box over any section/table/subplot to guide your agent without altering the saved PDF.
-- **Page Management & Before/After Compare:** open the collapsible **Pages** thumbnail strip to jump, reorder, duplicate, rotate 90°, insert blank pages, or delete pages (preserving bookmarks/metadata), and toggle the **Original ⇄ Edited** split slider anytime.
-- **Instant Save or Multi-Page Sync to Agent:** save a patched vector PDF immediately (with automatic `.orig.pdf` backup), or attach edits, comment pins, and per-page preview PNGs directly to your current chat message without sending.
+PDF, SVG, Markdown, and LaTeX files are inspected and patched locally through a persistent Python worker using PyMuPDF, preserving embedded fonts, page bookmarks, metadata, and underlying graphics. HTML files open directly in a live interactive browser view (with local CSS, JS, and images bundled automatically) so you can browse tabs and widgets normally, then switch to Edit or Comment mode on the exact view you navigated to.
 
-## Requirements
+## Setup
 
-Runs a local Python worker via `uv` (`pymupdf` and `pymupdf-fonts`, or system Python 3 with `pymupdf`) on the Paseo daemon host (macOS, Linux, or Windows). All rendering and edits stay strictly local inside your workspace.
+PDF, SVG, Markdown, and LaTeX editing requires `uv` (which fetches `pymupdf` and `pymupdf-fonts` automatically) or Python 3 with `pymupdf` installed on the Paseo daemon host. Optional LaTeX compilers (`tectonic`, `xelatex`, `pdflatex`, or `lualatex`) are used automatically for `.tex` files when available, with a built-in preview fallback when none is installed. Live HTML mode runs directly in the browser with no extra setup.
+
+## Capabilities
+
+- **Open workspace files:** access `.pdf`, `.svg`, `.html`/`.htm`, `.md`, and `.tex` files from the Vector Studio header button, the Files panel (**Open with -> Vector Studio**), Command Center, or `/vector [path]`.
+- **Direct text editing:** double-click text to edit inline (`Shift+Enter` for new lines), preserve mixed inline styles (bold, italic, monospace) and multi-line paragraph reflow, toggle bold, italic, underline, superscript, and subscript, adjust alignment, type exact font sizes, and pick from document colors, standard colors, custom swatches, or hex codes.
+- **Vector elements and smart snap guides:** drag legends, bars, shapes, brackets, error bars, curves, axes, and images with magnetic snap guides (hold `Alt`/`Option` to bypass), multi-select by marquee or `Shift+Click` to move or align groups, recolor bars and shapes in place, and insert vector arrows, boxes, lines, or workspace images.
+- **Live HTML mode:** switch between Browse, Edit, and Comment without reloading the page; edit leaf text inline, drag elements, restyle colors or sizes, and sync exact CSS selectors back to the source HTML/CSS/JS.
+- **Agent comment pins and area boxes:** drop numbered amber pins or drag area boxes to give spatial instructions to your agent; pins appear on preview images sent to the agent and are never written into saved PDFs.
+- **Page management and compare view:** jump, reorder, rotate, duplicate, insert blank pages, or delete pages in multi-page PDFs, and compare original vs. edited pages with a split-view slider.
+- **Local saving and Sync to Agent:** save patched PDFs locally (creating an `.orig.pdf` backup on first overwrite, or exporting `_edited.pdf` for non-PDF sources) or attach structured edits, comments, and preview PNGs directly to your current chat draft without sending. All processing runs locally within the active workspace.
