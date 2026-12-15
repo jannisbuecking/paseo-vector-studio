@@ -655,31 +655,56 @@ def draw_unicode_text(
     color_hex: str,
     angle: float = 0.0,
     embedded_candidates: list[pymupdf.Font] | None = None,
+    align: str = "left",
+    align_box: tuple[float, float] | None = None,
 ) -> None:
     if not text:
         return
     primary, fallback, mono = _choose_font_pair(bold, italic)
-    runs = _split_font_runs(text, embedded_candidates or [], primary, fallback, mono)
     rgb = hex_to_rgb_tuple(color_hex)
     pr = page.rect
-    ox, oy = float(origin[0]), float(origin[1])
-    # Prevent horizontal text from getting silently clipped off the page edges (e.g. centered/long renames near margins)
-    if abs(angle) <= 0.5:
-        total_w = sum(f.text_length(rt, fontsize=fontsize) for f, rt in runs)
-        max_x = max(pr.x0 + 1.0, pr.x1 - total_w - 1.0)
-        ox = max(pr.x0 + 1.0, min(ox, max_x))
-        oy = max(pr.y0 + fontsize * 0.85, min(oy, pr.y1 - 1.0))
+    base_ox, base_oy = float(origin[0]), float(origin[1])
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    line_height = fontsize * 1.25
 
     tw = pymupdf.TextWriter(pr, color=rgb)
-    pos = pymupdf.Point(ox, oy)
+    anchor_pos = pymupdf.Point(base_ox, base_oy)
 
-    cur_pos = pos
-    for font_obj, run_text in runs:
-        res = tw.append(cur_pos, run_text, font=font_obj, fontsize=fontsize)
-        cur_pos = res[1]
+    for line_idx, line_text in enumerate(lines):
+        if not line_text:
+            continue
+        runs = _split_font_runs(line_text, embedded_candidates or [], primary, fallback, mono)
+        line_w = sum(f.text_length(rt, fontsize=fontsize) for f, rt in runs)
+
+        ox = base_ox
+        oy = base_oy + line_idx * line_height
+
+        # Per-line alignment for horizontal text
+        if abs(angle) <= 0.5:
+            if align_box is not None and align in ("center", "right"):
+                box_l, box_r = align_box
+                if align == "center":
+                    ox = (box_l + box_r) * 0.5 - line_w * 0.5
+                else:
+                    ox = box_r - line_w
+            elif align_box is None and align in ("center", "right"):
+                if align == "center":
+                    ox = base_ox - line_w * 0.5
+                else:
+                    ox = base_ox - line_w
+
+            # Prevent horizontal lines from getting silently clipped off page edges
+            max_x = max(pr.x0 + 1.0, pr.x1 - line_w - 1.0)
+            ox = max(pr.x0 + 1.0, min(ox, max_x))
+            oy = max(pr.y0 + fontsize * 0.85, min(oy, pr.y1 - 1.0))
+
+        cur_pos = pymupdf.Point(ox, oy)
+        for font_obj, run_text in runs:
+            res = tw.append(cur_pos, run_text, font=font_obj, fontsize=fontsize)
+            cur_pos = res[1]
 
     if abs(angle) > 0.5:
-        morph = (pos, pymupdf.Matrix(angle))
+        morph = (anchor_pos, pymupdf.Matrix(angle))
         tw.write_text(page, color=rgb, morph=morph)
     else:
         tw.write_text(page, color=rgb)
@@ -820,17 +845,9 @@ def apply_operations_to_page(
         else:
             base_x, base_y = float(b[0]), float(b[3]) - fontsize * 0.2
 
-        # Compute horizontal alignment inside original bounding box [b[0], b[2]] for horizontal text
-        if abs(angle) < 1.0 and align in ("center", "right"):
-            tw = measure_text_width(new_text, fontsize, bold, italic, emb_candidates)
-            if align == "center":
-                ox = (float(b[0]) + float(b[2])) * 0.5 - tw * 0.5 + dx
-            else:
-                ox = float(b[2]) - tw + dx
-            oy = base_y + dy
-        else:
-            ox = base_x + dx
-            oy = base_y + dy
+        ox = base_x + dx
+        oy = base_y + dy
+        align_box = (float(b[0]) + dx, float(b[2]) + dx) if abs(angle) < 1.0 else None
 
         draw_unicode_text(
             page,
@@ -842,6 +859,8 @@ def apply_operations_to_page(
             color_hex=str(op.get("color", "#111111")),
             angle=angle,
             embedded_candidates=emb_candidates,
+            align=align,
+            align_box=align_box,
         )
 
     for op in text_adds:
@@ -855,12 +874,6 @@ def apply_operations_to_page(
         x = float(op.get("x", 40.0))
         y = float(op.get("y", 40.0))
         emb_candidates = _select_embedded_candidates(embedded_fonts, None, bold, italic)
-        if align in ("center", "right"):
-            tw = measure_text_width(txt, fontsize, bold, italic, emb_candidates)
-            if align == "center":
-                x = x - tw * 0.5
-            else:
-                x = x - tw
         draw_unicode_text(
             page,
             origin=(x, y),
@@ -871,6 +884,8 @@ def apply_operations_to_page(
             color_hex=str(op.get("color", "#111111")),
             angle=float(op.get("angle", 0.0)),
             embedded_candidates=emb_candidates,
+            align=align,
+            align_box=None,
         )
 
 

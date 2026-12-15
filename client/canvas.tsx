@@ -60,6 +60,32 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function measureMultiline(text: string): { lineCount: number; maxChars: number } {
+  const lines = text.split("\n");
+  let maxChars = 1;
+  for (const l of lines) {
+    if (l.length > maxChars) maxChars = l.length;
+  }
+  return { lineCount: Math.max(1, lines.length), maxChars };
+}
+
+function handleInlineKeyPress(
+  e: { nativeEvent: { key?: string; shiftKey?: boolean }; preventDefault?: () => void },
+  onFinish: () => void,
+): void {
+  const key = e.nativeEvent?.key;
+  if (key === "Escape") {
+    e.preventDefault?.();
+    onFinish();
+    return;
+  }
+  // Enter finishes editing; Shift+Enter inserts a new line below!
+  if (key === "Enter" && !e.nativeEvent?.shiftKey) {
+    e.preventDefault?.();
+    onFinish();
+  }
+}
+
 function pointToSegmentDist(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
   const dx = x2 - x1;
   const dy = y2 - y1;
@@ -776,7 +802,7 @@ export function FigureCanvas({
     const rLeft = rCx - rW * 0.5;
     const rTop = rCy - rH * 0.5;
 
-    const canOpaqueMask = reg.elementType !== "curve" && reg.elementType !== "axis";
+    const canOpaqueMask = reg.elementType !== "curve";
     if (!wasRenderedDeleted && canOpaqueMask && (hasMove || hasScale || hasOptDelete)) {
       optimisticMasks.push({
         key: `rmask_${reg.id}`,
@@ -887,7 +913,8 @@ export function FigureCanvas({
     if (isDeleted || isInline) continue;
 
     // Pixel-perfect cutout whenever the rendered text matches current text & style (moves rotated/math/embedded fonts flawlessly!)
-    const canUseCutout = !wasRenderedDeleted && !hasStyleOrContentChange && rText.length <= t.text.length * 1.18 + 2;
+    const canUseCutout =
+      !wasRenderedDeleted && !hasStyleOrContentChange && !rText.includes("\n") && rText.length <= t.text.length * 1.18 + 2;
     if (canUseCutout && hasMove) {
       optimisticCutouts.push({
         key: `tcut_${t.id}`,
@@ -902,7 +929,8 @@ export function FigureCanvas({
       });
     } else if (hasStyleOrContentChange || hasMove) {
       const fontPx = Math.max(8, curSize * scaleY);
-      const estW = Math.max(rW, curText.length * fontPx * 0.62 + 8);
+      const { lineCount, maxChars } = measureMultiline(curText);
+      const estW = Math.max(rW, maxChars * fontPx * 0.62 + 8);
       const boxLeft =
         curAlign === "center"
           ? rLeft + totalDx + (rW - estW) * 0.5
@@ -914,7 +942,7 @@ export function FigureCanvas({
         left: boxLeft,
         top: rTop + totalDy,
         width: estW,
-        height: Math.max(rH, fontPx * 1.3),
+        height: Math.max(rH, lineCount * fontPx * 1.25 + 4),
         text: curText,
         fontSizePx: fontPx,
         bold: curBold,
@@ -935,8 +963,9 @@ export function FigureCanvas({
     const dragDy = dragged && activeDrag ? activeDrag.dyPx : 0;
 
     const rAdded = rOp?.kind === "add_text" ? rOp : null;
-    const estW = Math.max(40, op.text.length * op.fontSize * 0.64 * scaleX + 10);
-    const estH = Math.max(16, op.fontSize * 1.35 * scaleY + 4);
+    const { lineCount, maxChars } = measureMultiline(op.text);
+    const estW = Math.max(40, maxChars * op.fontSize * 0.64 * scaleX + 10);
+    const estH = Math.max(16, lineCount * op.fontSize * 1.25 * scaleY + 4);
     const alignOff = op.align === "center" ? -estW * 0.5 : op.align === "right" ? -estW : 0;
     const dstLeft = op.x * scaleX + alignOff + dragDx;
     const dstTop = (op.y - op.fontSize) * scaleY + dragDy;
@@ -957,8 +986,9 @@ export function FigureCanvas({
     if (!changed) continue;
 
     if (rAdded) {
-      const rW = Math.max(40, rAdded.text.length * rAdded.fontSize * 0.64 * scaleX + 12);
-      const rH = Math.max(16, rAdded.fontSize * 1.4 * scaleY + 4);
+      const rMeas = measureMultiline(rAdded.text);
+      const rW = Math.max(40, rMeas.maxChars * rAdded.fontSize * 0.64 * scaleX + 12);
+      const rH = Math.max(16, rMeas.lineCount * rAdded.fontSize * 1.3 * scaleY + 4);
       const rAlignOff = rAdded.align === "center" ? -rW * 0.5 : rAdded.align === "right" ? -rW : 0;
       optimisticMasks.push({
         key: `amask_${op.id}`,
@@ -1079,10 +1109,10 @@ export function FigureCanvas({
           }}
         >
           <Text
-            numberOfLines={1}
             style={{
               color: ot.color,
               fontSize: ot.fontSizePx,
+              lineHeight: ot.fontSizePx * 1.25,
               fontWeight: ot.bold ? "700" : "400",
               fontStyle: ot.italic ? "italic" : "normal",
               textAlign: ot.align,
@@ -1248,7 +1278,9 @@ export function FigureCanvas({
             const curColor = isEdited ? op.color : t.color;
             const curAlign = isEdited ? (op.align ?? "left") : "left";
             const fontPx = Math.max(10, Math.round(curFontSize * scaleY));
-            const estTextPx = Math.max(width + 16, curText.length * fontPx * 0.65 + 24);
+            const lineH = Math.round(fontPx * 1.25);
+            const { lineCount, maxChars } = measureMultiline(curText);
+            const estTextPx = Math.max(width + 16, maxChars * fontPx * 0.65 + 24);
             const boxWidth = Math.min(displayWidth - 8, estTextPx);
             const boxLeft =
               curAlign === "center"
@@ -1256,7 +1288,7 @@ export function FigureCanvas({
                 : curAlign === "right"
                   ? clamp(left + width - boxWidth, 4, Math.max(4, displayWidth - boxWidth - 4))
                   : clamp(left - 2, 4, Math.max(4, displayWidth - boxWidth - 4));
-            const boxHeight = Math.max(height + 6, fontPx + 10);
+            const boxHeight = Math.max(height + 6, lineCount * lineH + 10);
 
             return (
               <View
@@ -1279,22 +1311,21 @@ export function FigureCanvas({
               >
                 <TextInput
                   autoFocus
+                  multiline
                   selectTextOnFocus
                   value={curText}
                   onChangeText={(val) => onInlineTextChange({ kind: "text", id: t.id }, val)}
-                  onSubmitEditing={onFinishInlineEdit}
                   onBlur={onFinishInlineEdit}
-                  onKeyPress={(e) => {
-                    if (e.nativeEvent.key === "Escape") onFinishInlineEdit();
-                  }}
+                  onKeyPress={(e) => handleInlineKeyPress(e as never, onFinishInlineEdit)}
                   style={{
                     color: curColor,
                     fontSize: fontPx,
+                    lineHeight: lineH,
                     fontWeight: curBold ? "700" : "400",
                     fontStyle: curItalic ? "italic" : "normal",
                     textAlign: curAlign,
                     paddingHorizontal: 4,
-                    paddingVertical: 1,
+                    paddingVertical: 2,
                     minHeight: boxHeight - 4,
                   }}
                 />
@@ -1349,8 +1380,9 @@ export function FigureCanvas({
         {addedOps.map((op) => {
           const item: SelectionItem = { kind: "added", id: op.id };
           const isSelected = selectedKeys.has(selectionKey(item));
-          const estW = Math.max(40, op.text.length * op.fontSize * 0.62 * scaleX + 10);
-          const estH = Math.max(isTouch ? 24 : 18, op.fontSize * 1.35 * scaleY + 4);
+          const { lineCount, maxChars } = measureMultiline(op.text);
+          const estW = Math.max(40, maxChars * op.fontSize * 0.62 * scaleX + 10);
+          const estH = Math.max(isTouch ? 24 : 18, lineCount * op.fontSize * 1.25 * scaleY + 6);
           const alignOffset = op.align === "center" ? -estW * 0.5 : op.align === "right" ? -estW : 0;
           const left = op.x * scaleX + alignOffset - 3;
           const top = (op.y - op.fontSize) * scaleY - 2;
@@ -1359,8 +1391,9 @@ export function FigureCanvas({
           const isInlineEditing = inlineEditTarget?.kind === "added" && inlineEditTarget.id === op.id;
           if (isInlineEditing) {
             const fontPx = Math.max(11, Math.round(op.fontSize * scaleY));
-            const boxWidth = Math.min(displayWidth - 8, Math.max(110, op.text.length * fontPx * 0.68 + 28));
-            const boxHeight = Math.max(24, fontPx + 10);
+            const lineH = Math.round(fontPx * 1.25);
+            const boxWidth = Math.min(displayWidth - 8, Math.max(110, maxChars * fontPx * 0.68 + 28));
+            const boxHeight = Math.max(24, lineCount * lineH + 10);
             const alignOff = op.align === "center" ? -boxWidth * 0.5 : op.align === "right" ? -boxWidth : 0;
             const boxLeft = clamp(op.x * scaleX + alignOff - 3, 4, Math.max(4, displayWidth - boxWidth - 4));
 
@@ -1385,22 +1418,21 @@ export function FigureCanvas({
               >
                 <TextInput
                   autoFocus
+                  multiline
                   selectTextOnFocus
                   value={op.text}
                   onChangeText={(val) => onInlineTextChange({ kind: "added", id: op.id }, val)}
-                  onSubmitEditing={onFinishInlineEdit}
                   onBlur={onFinishInlineEdit}
-                  onKeyPress={(e) => {
-                    if (e.nativeEvent.key === "Escape") onFinishInlineEdit();
-                  }}
+                  onKeyPress={(e) => handleInlineKeyPress(e as never, onFinishInlineEdit)}
                   style={{
                     color: op.color,
                     fontSize: fontPx,
+                    lineHeight: lineH,
                     fontWeight: op.bold ? "700" : "400",
                     fontStyle: op.italic ? "italic" : "normal",
                     textAlign: op.align ?? "left",
                     paddingHorizontal: 4,
-                    paddingVertical: 1,
+                    paddingVertical: 2,
                     minHeight: boxHeight - 4,
                   }}
                 />

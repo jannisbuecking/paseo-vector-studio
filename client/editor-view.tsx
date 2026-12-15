@@ -1681,12 +1681,11 @@ export function FigureEditorView({
               <ToolbarIconBtn
                 tooltip={formatShortcutLabel("Save As", "⇧⌘S", "Ctrl+Shift+S")}
                 disabled={saving}
-                style={[pill(false), { paddingHorizontal: 7, flexDirection: "row", alignItems: "center", gap: 4, opacity: saving ? 0.5 : 1 }]}
+                style={[pill(false), { paddingHorizontal: 7, opacity: saving ? 0.5 : 1 }]}
                 theme={theme}
                 onPress={openSaveAsModal}
               >
                 <Icon name="FileOutput" size={14} color={theme.colors.foreground} />
-                {!isCompact && <Text style={pillText(false)}>Save As</Text>}
               </ToolbarIconBtn>
               <Pressable
                 style={[pill(true), { opacity: operations.length > 0 ? 1 : 0.45 }]}
@@ -2085,8 +2084,11 @@ export function FigureEditorView({
                     ) : (
                       <>
                         <View style={{ gap: 4 }}>
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Label text</Text>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                            Label text (Shift+Enter for new line)
+                          </Text>
                           <TextInput
+                            multiline
                             value={selectedTextOp?.kind === "edit_text" ? selectedTextOp.newText : selectedText.text}
                             onChangeText={(txt) => upsertTextEdit(selectedText, { newText: txt })}
                             style={{
@@ -2097,6 +2099,7 @@ export function FigureEditorView({
                               borderRadius: 6,
                               paddingHorizontal: 8,
                               paddingVertical: 6,
+                              minHeight: 34,
                               fontSize: 13,
                             }}
                           />
@@ -2357,6 +2360,7 @@ export function FigureEditorView({
                       </Pressable>
                     </View>
                     <TextInput
+                      multiline
                       value={selectedAddedOp.text}
                       onChangeText={(txt) =>
                         commitOps((prev) =>
@@ -2371,6 +2375,7 @@ export function FigureEditorView({
                         borderRadius: 6,
                         paddingHorizontal: 8,
                         paddingVertical: 6,
+                        minHeight: 34,
                         fontSize: 13,
                       }}
                     />
@@ -2900,7 +2905,7 @@ export function FigureEditorView({
             <View style={{ gap: 10 }}>
               <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>Editing on the Canvas</Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap any text</Text> to edit it directly on the figure (Enter to finish, Esc to close).{"\n"}
+                • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap any text</Text> to edit it directly on the figure (Enter to finish, Shift+Enter for a new line, Esc to close).{"\n"}
                 • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Double-click / double-tap empty space</Text> anywhere on the PDF to add and type a new label right in place.{"\n"}
                 • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Drag</Text> any text, legend, bar, shape, error bar, bracket, axis, or plotted curve to move it live.
               </Text>
