@@ -1098,10 +1098,10 @@ export function HtmlStudioView({
 
   // Agent recipients for Sync to Agent
   const agentsQuery = useQuery({
-    queryKey: ["fig-editor.agents", workspaceId],
+    queryKey: ["fig-editor.agents", workspaceId, syncOpen],
     queryFn: async () => {
       const res = await paseo.agents.list({ page: { limit: 100 } });
-      return res.entries as unknown as WorkspaceAgentInfo[];
+      return res.entries.map((e) => e.agent as unknown as WorkspaceAgentInfo);
     },
     enabled: syncOpen,
     staleTime: 3_000,
