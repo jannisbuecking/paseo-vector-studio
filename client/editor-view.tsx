@@ -482,7 +482,7 @@ export function FigureEditorView({
   const platformInfo = useMemo(() => getPlatformInfo(), []);
   const [canvasViewportNode, setCanvasViewportNode] = useState<unknown>(null);
   const [sidebarOpen, setSidebarOpen] = useState(() => !layout.compact && winWidth >= 900);
-  const [sidebarWidth, setSidebarWidth] = useState(320);
+  const [sidebarWidth, setSidebarWidth] = useState(210);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [pagesOpen, setPagesOpen] = useState(false);
   const [pageOpBusy, setPageOpBusy] = useState(false);
@@ -493,7 +493,7 @@ export function FigureEditorView({
   const [helpOpen, setHelpOpen] = useState(false);
   const addSeqRef = useRef(0);
 
-  const sidebarResizeStartRef = useRef(320);
+  const sidebarResizeStartRef = useRef(210);
   const sidebarWidthRef = useRef(sidebarWidth);
   sidebarWidthRef.current = sidebarWidth;
 
@@ -2412,21 +2412,22 @@ export function FigureEditorView({
           <View
             style={{
               flexDirection: "row",
+              flexWrap: "wrap",
               borderBottomWidth: 1,
               borderColor: theme.colors.border,
-              paddingHorizontal: 8,
+              paddingHorizontal: 6,
               paddingVertical: 6,
-              gap: 6,
+              gap: 4,
             }}
           >
-            <Pressable style={pill(inspectorTab === "selected")} onPress={() => setInspectorTab("selected")}>
-              <Text style={pillText(inspectorTab === "selected")}>Inspector</Text>
+            <Pressable style={[pill(inspectorTab === "selected"), { paddingHorizontal: 6, paddingVertical: 4 }]} onPress={() => setInspectorTab("selected")}>
+              <Text style={[pillText(inspectorTab === "selected"), { fontSize: 11 }]}>Inspector</Text>
             </Pressable>
-            <Pressable style={pill(inspectorTab === "edits")} onPress={() => setInspectorTab("edits")}>
-              <Text style={pillText(inspectorTab === "edits")}>Edits ({operations.length})</Text>
+            <Pressable style={[pill(inspectorTab === "edits"), { paddingHorizontal: 6, paddingVertical: 4 }]} onPress={() => setInspectorTab("edits")}>
+              <Text style={[pillText(inspectorTab === "edits"), { fontSize: 11 }]}>Edits ({operations.length})</Text>
             </Pressable>
-            <Pressable style={pill(inspectorTab === "elements")} onPress={() => setInspectorTab("elements")}>
-              <Text style={pillText(inspectorTab === "elements")}>Elements</Text>
+            <Pressable style={[pill(inspectorTab === "elements"), { paddingHorizontal: 6, paddingVertical: 4 }]} onPress={() => setInspectorTab("elements")}>
+              <Text style={[pillText(inspectorTab === "elements"), { fontSize: 11 }]}>Elements</Text>
             </Pressable>
           </View>
 
