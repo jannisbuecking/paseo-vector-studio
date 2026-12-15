@@ -267,7 +267,13 @@ export function buildAgentSyncPrompt(input: AgentSyncPromptInput): string {
 
   const lines: string[] = [];
 
-  if (workflowKind === "script") {
+  const isDirectSourceDoc = /\.(html|htm|md|tex|svg)$/i.test(figurePath);
+
+  if (isDirectSourceDoc) {
+    lines.push(
+      `Please update \`${figurePath}\` directly to apply these ${changeNoun} made in Paseo Vector Studio:`,
+    );
+  } else if (workflowKind === "script") {
     lines.push(
       `Please update the source script that generates \`${figurePath}\` to apply these ${changeNoun} made in Paseo Vector Studio (and re-render the PDF):`,
     );
@@ -328,7 +334,9 @@ export function buildAgentSyncPrompt(input: AgentSyncPromptInput): string {
     lines.push("");
   }
 
-  if (workflowKind === "script") {
+  if (isDirectSourceDoc) {
+    lines.push(`Please apply these edits cleanly directly in \`${figurePath}\`.`);
+  } else if (workflowKind === "script") {
     lines.push("Please update the generating code cleanly (so future re-runs preserve these changes) and re-generate the PDF.");
   } else if (workflowKind === "document") {
     lines.push("Please update the source document/template cleanly and rebuild the PDF.");

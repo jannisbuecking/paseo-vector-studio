@@ -1,10 +1,10 @@
 # Vector Studio for Paseo
 
-Interactive vector PDF & SVG editor right inside [Paseo](https://paseo.sh)—built for tweaking scientific figures, LaTeX/Typst papers, slide decks, HTML/React reports, and standalone PDFs visually, dropping comment pins for your AI agent, and syncing exact changes back to source files or saving directly.
+Interactive visual editor for **PDF, SVG, HTML, Markdown, and LaTeX** files right inside [Paseo](https://paseo.sh)—built for tweaking scientific figures, papers, slide decks, reports, and notes visually, dropping comment pins for your AI agent, and syncing exact changes back to source files or saving directly as vector PDF.
 
 ## Features
 
-- **Direct on-canvas text editing:** double-click any label or heading on a PDF to edit it right in place (`Shift+Enter` for multi-line text), adjust alignment (`Left` / `Center` / `Right` / `Center on Page`), font size (type exact `pt` or `−`/`+`), bold/italic, and color while preserving the PDF's **embedded TrueType fonts** (with full Latin, Greek/Math, and CJK fallback). Double-click empty space to add new text anywhere.
+- **Direct on-canvas text editing:** double-click any label or heading to edit it right in place (`Shift+Enter` for multi-line text), adjust alignment (`Left` / `Center` / `Right`), font size (type exact `pt` or `−`/`+`), bold/italic, and color while preserving the PDF's **embedded TrueType fonts** (with full Latin, Greek/Math, and CJK fallback). Double-click empty space to add new text anywhere.
 - **Visual Agent Comment Pins & Area Boxes (`C`):** click to drop a numbered instruction pin or drag to highlight an entire paragraph, table, or subplot with an amber area box. Comments are never printed into saved PDFs and appear as numbered amber markers on the preview PNG(s) sent to your agent.
 - **Insert Vector Shapes & Workspace Images (`+`):** draw crisp vector arrows, boxes, and lines directly on the PDF or embed workspace `.png`, `.jpg`, and vector `.svg` images with full stroke/fill/resize controls.
 - **Select, edit, snap & align vector elements:** click legends, colored bars, schematic boxes, error bars, significance brackets, axis lines, embedded images, and plotted curves to move (with live **magnetic Smart Snap Guides** — hold `Alt`/`Option` to bypass), scale, recolor, or delete them losslessly. Draw a rectangle or `Shift+Click` to multi-select, align, or distribute evenly.

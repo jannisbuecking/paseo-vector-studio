@@ -132,7 +132,7 @@ export default function contribute(client: PluginClientContext) {
       id: "vector-studio",
       title: "Vector Studio",
       icon: "PenTool",
-      files: { extensions: ["pdf", "svg"] },
+      files: { extensions: ["pdf", "svg", "html", "htm", "md", "tex"] },
       Component: FigureFilePanel,
     }),
     client.addWorkspacePanel({

@@ -166,7 +166,7 @@ export default function contribute(server: PluginServerContext) {
     const allSidecar = await readAllSidecarPages(absPath);
     const hasFreshBackup = existsSync(backup) && allSidecar.isFresh;
     const sourceFile = hasFreshBackup ? backup : absPath;
-    const isSvg = absPath.toLowerCase().endsWith(".svg");
+    const isNonPdfSource = !absPath.toLowerCase().endsWith(".pdf");
 
     let targetAbs: string;
     let isOverwrite = false;
@@ -179,10 +179,10 @@ export default function contribute(server: PluginServerContext) {
       const resolved = await resolveWorkspaceFile(root, cleaned);
       await mkdir(dirname(resolved.absPath), { recursive: true });
       targetAbs = resolved.absPath;
-      isOverwrite = targetAbs === absPath && !isSvg;
+      isOverwrite = targetAbs === absPath && !isNonPdfSource;
     } else {
-      targetAbs = mode === "copy" || isSvg ? editedCopyPathFor(absPath) : absPath;
-      isOverwrite = mode === "overwrite" && !isSvg;
+      targetAbs = mode === "copy" || isNonPdfSource ? editedCopyPathFor(absPath) : absPath;
+      isOverwrite = mode === "overwrite" && !isNonPdfSource;
     }
 
     if (!existsSync(sourceFile)) {
@@ -247,7 +247,7 @@ export default function contribute(server: PluginServerContext) {
     const { absPath } = await resolveWorkspaceFile(root, path);
     const previewDir = join(dirname(absPath), ".figedit");
     await mkdir(previewDir, { recursive: true });
-    const stem = basename(absPath).replace(/\.(pdf|svg)$/i, "");
+    const stem = basename(absPath).replace(/\.(pdf|svg|html|htm|md|tex)$/i, "");
     const suffix = pageNumber ? `_p${pageNumber}_target_preview.png` : "_target_preview.png";
     const outAbs = join(previewDir, `${stem}${suffix}`);
     await writeFile(outAbs, Buffer.from(imageBase64, "base64"));
@@ -272,8 +272,8 @@ export default function contribute(server: PluginServerContext) {
     if (!existsSync(absPath)) {
       throw new Error(`File not found: ${relPath}`);
     }
-    if (absPath.toLowerCase().endsWith(".svg")) {
-      throw new Error("Page operations are only supported for PDF files (save SVG as PDF first).");
+    if (!absPath.toLowerCase().endsWith(".pdf")) {
+      throw new Error("Page operations are only supported for PDF files (save/export as PDF first).");
     }
     const backup = backupPathFor(absPath);
     const allSidecar = await readAllSidecarPages(absPath);

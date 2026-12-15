@@ -1,7 +1,7 @@
 {
   "id": "paseo-vector-studio",
   "name": "Vector Studio",
-  "description": "Visual PDF & SVG editor right inside Paseo — edit text inline, drag with smart snap guides, insert arrows/boxes/images, drop agent comment pins & area boxes, manage pages, compare before/after, and sync multi-page edits straight to your agent.",
+  "description": "Visual PDF, SVG, HTML, Markdown & LaTeX editor right inside Paseo — edit text inline, drag with smart snap guides, insert arrows/boxes/images, drop agent comment pins & area boxes, manage pages, compare before/after, and sync multi-page edits straight to your agent.",
   "icon": "assets/icon.png",
   "media": [],
   "requirements": {

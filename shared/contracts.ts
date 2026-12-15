@@ -167,7 +167,7 @@ export const figureEntrySchema = z.object({
   path: z.string(),
   name: z.string(),
   folder: z.string(),
-  ext: z.enum(["pdf", "svg"]),
+  ext: z.enum(["pdf", "svg", "html", "md", "tex"]),
   sizeBytes: z.number(),
   mtimeMs: z.number(),
   hasEdits: z.boolean(),

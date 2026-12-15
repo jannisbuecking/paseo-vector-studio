@@ -50,7 +50,6 @@ import {
   applyGroupDelete,
   applyItemDeltas,
   computeAlignDeltas,
-  computeCenterGroupOnPageDeltas,
   computeDistributeDeltas,
   currentBBoxOf,
   describeSelectionItem,
@@ -90,6 +89,8 @@ function ColorPickerRow({
   documentColors,
   customColors,
   onAddCustomColor,
+  onRemoveCustomColor,
+  onClearCustomColors,
   theme,
   onSelect,
 }: {
@@ -97,6 +98,8 @@ function ColorPickerRow({
   documentColors: readonly string[];
   customColors: readonly string[];
   onAddCustomColor: (hex: string) => void;
+  onRemoveCustomColor: (hex: string) => void;
+  onClearCustomColors: () => void;
   theme: PluginHostProps["theme"];
   onSelect: (hex: string) => void;
 }) {
@@ -122,6 +125,9 @@ function ColorPickerRow({
   };
 
   const normActive = activeColor.toLowerCase();
+  const extraCustomColors = customColors.filter(
+    (c) => !(STANDARD_COLOR_SWATCHES as readonly string[]).includes(c),
+  );
 
   const renderSwatch = (hex: string, keyPrefix: string) => (
     <Pressable
@@ -139,13 +145,53 @@ function ColorPickerRow({
     />
   );
 
+  const renderRemovableCustomSwatch = (hex: string) => (
+    <View key={`cust_${hex}`} style={{ position: "relative", width: 22, height: 22, justifyContent: "center", alignItems: "center" }}>
+      <Pressable
+        accessibilityLabel={`Custom color ${hex}`}
+        onPress={() => onSelect(hex)}
+        style={{
+          width: 20,
+          height: 20,
+          borderRadius: 10,
+          backgroundColor: hex,
+          borderWidth: normActive === hex ? 2 : 1,
+          borderColor: normActive === hex ? theme.colors.accent : theme.colors.border,
+        }}
+      />
+      <Pressable
+        accessibilityLabel={`Remove custom color ${hex}`}
+        onPress={(e) => {
+          e?.stopPropagation?.();
+          onRemoveCustomColor(hex);
+        }}
+        hitSlop={4}
+        style={{
+          position: "absolute",
+          top: -3,
+          right: -3,
+          width: 12,
+          height: 12,
+          borderRadius: 6,
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Text style={{ color: theme.colors.foreground, fontSize: 8, fontWeight: "800", lineHeight: 9 }}>×</Text>
+      </Pressable>
+    </View>
+  );
+
   return (
     <View style={{ gap: 8 }}>
-      {/* Section 1: All colors extracted from the current PDF */}
+      {/* Section 1: All colors extracted from the current document */}
       {documentColors.length > 0 && (
         <View style={{ gap: 4 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-            PDF colors ({documentColors.length})
+            Document colors ({documentColors.length})
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             {documentColors.map((hex) => renderSwatch(hex, "pdf"))}
@@ -153,16 +199,23 @@ function ColorPickerRow({
         </View>
       )}
 
-      {/* Section 2: 12 Standard colors + custom added colors + Palette + #hex input */}
+      {/* Section 2: 12 Standard colors + removable custom colors + Palette + #hex input */}
       <View style={{ gap: 5 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-          Standard colors
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+            Standard colors
+          </Text>
+          {extraCustomColors.length > 0 && (
+            <Pressable onPress={onClearCustomColors} hitSlop={4}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, textDecorationLine: "underline" }}>
+                Clear custom
+              </Text>
+            </Pressable>
+          )}
+        </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           {STANDARD_COLOR_SWATCHES.map((hex) => renderSwatch(hex, "std"))}
-          {customColors
-            .filter((c) => !(STANDARD_COLOR_SWATCHES as readonly string[]).includes(c))
-            .map((hex) => renderSwatch(hex, "cust"))}
+          {extraCustomColors.map((hex) => renderRemovableCustomSwatch(hex))}
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2 }}>
@@ -473,11 +526,17 @@ export function FigureEditorView({
   const [pageIndex, setPageIndex] = useState(0);
   const [zoom, setZoom] = useState(1.0);
   const [nudgeStep, setNudgeStep] = useState<number>(4);
-  const [saveMode, setSaveMode] = useState<"overwrite" | "copy">("overwrite");
   const [customColors, setCustomColors] = useState<string[]>([]);
   const addCustomColor = useCallback((hex: string) => {
     const norm = hex.trim().toLowerCase();
     setCustomColors((prev) => (prev.includes(norm) ? prev : [...prev.slice(-11), norm]));
+  }, []);
+  const removeCustomColor = useCallback((hex: string) => {
+    const norm = hex.trim().toLowerCase();
+    setCustomColors((prev) => prev.filter((c) => c !== norm));
+  }, []);
+  const clearCustomColors = useCallback(() => {
+    setCustomColors([]);
   }, []);
   const platformInfo = useMemo(() => getPlatformInfo(), []);
   const [canvasViewportNode, setCanvasViewportNode] = useState<unknown>(null);
@@ -596,7 +655,7 @@ export function FigureEditorView({
   });
 
   const fig = inspectQuery.data;
-  const isSvg = path.toLowerCase().endsWith(".svg");
+  const isNonPdfSource = !path.toLowerCase().endsWith(".pdf");
 
   const thumbnailsQuery = useQuery({
     queryKey: ["fig-editor.thumbs", workspaceId, path, fig?.sourceMtimeMs ?? 0, fig?.pageCount ?? 0],
@@ -1106,7 +1165,7 @@ export function FigureEditorView({
         workspaceId,
         path,
         pageIndex: fig.pageIndex,
-        mode: customPath ? "copy" : saveMode,
+        mode: customPath ? "copy" : "overwrite",
         ...(customPath ? { customOutputPath: customPath } : {}),
         operations,
         pagesOperations: pagesPayload,
@@ -1753,12 +1812,6 @@ export function FigureEditorView({
     [selections, commitOps, groupCtx],
   );
 
-  const handleCenterGroupOnPage = useCallback(() => {
-    const deltas = computeCenterGroupOnPageDeltas(selections, groupCtx);
-    if (deltas.length === 0) return;
-    commitOps((prev) => applyItemDeltas(prev, deltas, groupCtx));
-  }, [selections, commitOps, groupCtx]);
-
   const handleGroupDelete = useCallback(() => {
     if (selections.length === 0) return;
     commitOps((prev) => applyGroupDelete(prev, selections, groupCtx));
@@ -1992,7 +2045,7 @@ export function FigureEditorView({
             <View style={{ flexDirection: "row", alignItems: "center", gap: isCompact ? 5 : 8, flexShrink: 1 }}>
               {onBack && (
                 <Pressable style={pill(false)} onPress={onBack}>
-                  <Text style={pillText(false)}>{isCompact ? "←" : "← PDFs"}</Text>
+                  <Text style={pillText(false)}>{isCompact ? "←" : "← Files"}</Text>
                 </Pressable>
               )}
               <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: isCompact ? 12 : 13, fontWeight: "700", maxWidth: isCompact ? 120 : 190 }}>
@@ -2131,7 +2184,7 @@ export function FigureEditorView({
                 <Icon name="Redo2" size={15} color={theme.colors.foreground} />
               </ToolbarIconBtn>
               <ToolbarIconBtn
-                tooltip="Reload PDF from disk"
+                tooltip="Reload file from disk"
                 style={[pill(false), { paddingHorizontal: 7 }]}
                 theme={theme}
                 onPress={() => void inspectQuery.refetch()}
@@ -2139,7 +2192,7 @@ export function FigureEditorView({
                 <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
               </ToolbarIconBtn>
               <ToolbarIconBtn
-                tooltip={formatShortcutLabel("Save PDF", "⌘S", "Ctrl+S")}
+                tooltip={formatShortcutLabel(isNonPdfSource ? "Export edited PDF" : "Save PDF", "⌘S", "Ctrl+S")}
                 disabled={saving}
                 style={[pill(false, dirty ? "success" : undefined), { paddingHorizontal: 7, opacity: saving ? 0.5 : 1 }]}
                 theme={theme}
@@ -2202,7 +2255,7 @@ export function FigureEditorView({
               pageCount={fig.pageCount}
               activePageIndex={fig.pageIndex}
               editCountByPage={Object.fromEntries(allPagesBundles.map((b) => [b.pageIndex, b.operations.length]))}
-              isSvg={isSvg}
+              isReadOnlyPages={isNonPdfSource}
               onSelectPage={(idx) => {
                 setCompareMode(false);
                 setPageIndex(idx);
@@ -2507,30 +2560,29 @@ export function FigureEditorView({
                       </View>
                     </View>
 
-                    {/* Distribute & Center on Page */}
-                    <View style={{ gap: 5 }}>
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Spacing & page</Text>
-                      <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
-                        {selections.length >= 3 && (
-                          <>
-                            <Pressable style={pill(false)} onPress={() => handleGroupDistribute("horizontal")}>
-                              <Text style={pillText(false)}>Distribute H</Text>
+                    {/* Distribute & Custom Vector Region */}
+                    {(selections.length >= 3 || lastMarqueeBbox) && (
+                      <View style={{ gap: 5 }}>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Spacing</Text>
+                        <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
+                          {selections.length >= 3 && (
+                            <>
+                              <Pressable style={pill(false)} onPress={() => handleGroupDistribute("horizontal")}>
+                                <Text style={pillText(false)}>Distribute H</Text>
+                              </Pressable>
+                              <Pressable style={pill(false)} onPress={() => handleGroupDistribute("vertical")}>
+                                <Text style={pillText(false)}>Distribute V</Text>
+                              </Pressable>
+                            </>
+                          )}
+                          {lastMarqueeBbox && (
+                            <Pressable style={pill(false)} onPress={() => handleCreateCustomRegion(lastMarqueeBbox)}>
+                              <Text style={pillText(false)}>Treat Box as Vector Region</Text>
                             </Pressable>
-                            <Pressable style={pill(false)} onPress={() => handleGroupDistribute("vertical")}>
-                              <Text style={pillText(false)}>Distribute V</Text>
-                            </Pressable>
-                          </>
-                        )}
-                        <Pressable style={pill(false)} onPress={handleCenterGroupOnPage}>
-                          <Text style={pillText(false)}>Center Group on Page</Text>
-                        </Pressable>
-                        {lastMarqueeBbox && (
-                          <Pressable style={pill(false)} onPress={() => handleCreateCustomRegion(lastMarqueeBbox)}>
-                            <Text style={pillText(false)}>Treat Box as Vector Region</Text>
-                          </Pressable>
-                        )}
+                          )}
+                        </View>
                       </View>
-                    </View>
+                    )}
 
                     {/* Selected items list */}
                     <View style={{ gap: 4 }}>
@@ -2614,7 +2666,7 @@ export function FigureEditorView({
                           />
                         </View>
 
-                        {/* Alignment inside text box + Center on Page */}
+                        {/* Alignment inside text box */}
                         <View style={{ gap: 5 }}>
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Text alignment</Text>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
@@ -2625,16 +2677,6 @@ export function FigureEditorView({
                                 </Text>
                               </Pressable>
                             ))}
-                            <Pressable
-                              style={pill(false)}
-                              onPress={() => {
-                                const boxCenterX = (selectedText.bbox[0] + selectedText.bbox[2]) * 0.5;
-                                const centerDx = Math.round((fig.widthPt * 0.5 - boxCenterX) * 10) / 10;
-                                upsertTextEdit(selectedText, { align: "center", dx: centerDx });
-                              }}
-                            >
-                              <Text style={pillText(false)}>Center on Page</Text>
-                            </Pressable>
                           </View>
                         </View>
 
@@ -2694,6 +2736,8 @@ export function FigureEditorView({
                           documentColors={documentColors}
                           customColors={customColors}
                           onAddCustomColor={addCustomColor}
+                          onRemoveCustomColor={removeCustomColor}
+                          onClearCustomColors={clearCustomColors}
                           theme={theme}
                           onSelect={(hex) => upsertTextEdit(selectedText, { color: hex })}
                         />
@@ -2835,6 +2879,8 @@ export function FigureEditorView({
                             documentColors={documentColors}
                             customColors={customColors}
                             onAddCustomColor={addCustomColor}
+                          onRemoveCustomColor={removeCustomColor}
+                          onClearCustomColors={clearCustomColors}
                             theme={theme}
                             onSelect={(hex) => upsertRegionEdit(selectedRegion, { recolorHex: hex })}
                           />
@@ -2904,20 +2950,6 @@ export function FigureEditorView({
                           </Text>
                         </Pressable>
                       ))}
-                      <Pressable
-                        style={pill(false)}
-                        onPress={() =>
-                          commitOps((prev) =>
-                            prev.map((op) =>
-                              op.kind === "add_text" && op.id === selectedAddedOp.id
-                                ? { ...op, x: Math.round(fig.widthPt * 5) / 10, align: "center" }
-                                : op,
-                            ),
-                          )
-                        }
-                      >
-                        <Text style={pillText(false)}>Center on Page</Text>
-                      </Pressable>
                     </View>
                     <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
                       <Pressable
@@ -2981,6 +3013,8 @@ export function FigureEditorView({
                       documentColors={documentColors}
                       customColors={customColors}
                       onAddCustomColor={addCustomColor}
+                      onRemoveCustomColor={removeCustomColor}
+                      onClearCustomColors={clearCustomColors}
                       theme={theme}
                       onSelect={(hex) =>
                         commitOps((prev) =>
@@ -3094,6 +3128,8 @@ export function FigureEditorView({
                       documentColors={documentColors}
                       customColors={customColors}
                       onAddCustomColor={addCustomColor}
+                      onRemoveCustomColor={removeCustomColor}
+                      onClearCustomColors={clearCustomColors}
                       theme={theme}
                       onSelect={(hex) =>
                         commitOps((prev) =>
@@ -3127,6 +3163,8 @@ export function FigureEditorView({
                           documentColors={documentColors}
                           customColors={customColors}
                           onAddCustomColor={addCustomColor}
+                          onRemoveCustomColor={removeCustomColor}
+                          onClearCustomColors={clearCustomColors}
                           theme={theme}
                           onSelect={(hex) =>
                             commitOps((prev) =>
@@ -3214,33 +3252,13 @@ export function FigureEditorView({
                       • Pinch to zoom at high DPI and two-finger swipe to scroll.
                     </Text>
 
-                    <View
-                      style={{
-                        padding: 10,
-                        borderRadius: 8,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                        gap: 8,
-                      }}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>Save Mode</Text>
-                      <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-                        <Pressable style={pill(saveMode === "overwrite")} onPress={() => setSaveMode("overwrite")}>
-                          <Text style={pillText(saveMode === "overwrite")}>Overwrite (.orig backup)</Text>
-                        </Pressable>
-                        <Pressable style={pill(saveMode === "copy")} onPress={() => setSaveMode("copy")}>
-                          <Text style={pillText(saveMode === "copy")}>_edited.pdf</Text>
-                        </Pressable>
-                      </View>
-                      {fig.hasBackup && (
-                        <Pressable style={pill(false, "danger")} disabled={reverting} onPress={() => void handleRevert()}>
-                          <Text style={pillText(false, "danger")}>
-                            {reverting ? "Reverting…" : "Revert to Original PDF"}
-                          </Text>
-                        </Pressable>
-                      )}
-                    </View>
+                    {fig.hasBackup && (
+                      <Pressable style={pill(false, "danger")} disabled={reverting} onPress={() => void handleRevert()}>
+                        <Text style={pillText(false, "danger")}>
+                          {reverting ? "Reverting…" : "Revert to Original PDF"}
+                        </Text>
+                      </Pressable>
+                    )}
                   </View>
                 )}
               </>

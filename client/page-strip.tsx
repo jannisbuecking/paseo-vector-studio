@@ -11,7 +11,7 @@ export interface PageStripProps {
   pageCount: number;
   activePageIndex: number;
   editCountByPage: Readonly<Record<number, number>>;
-  isSvg: boolean;
+  isReadOnlyPages: boolean;
   onSelectPage: (pageIndex: number) => void;
   onPageOp: (pageIndex: number, action: PageOpAction) => void;
 }
@@ -24,7 +24,7 @@ export function PageStrip({
   pageCount,
   activePageIndex,
   editCountByPage,
-  isSvg,
+  isReadOnlyPages,
   onSelectPage,
   onPageOp,
 }: PageStripProps) {
@@ -61,7 +61,7 @@ export function PageStrip({
         <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>
           Pages ({pageCount})
         </Text>
-        {!isSvg && (
+        {!isReadOnlyPages && (
           <Pressable
             disabled={busy}
             accessibilityLabel="Insert blank page"
@@ -137,7 +137,7 @@ export function PageStrip({
                   </View>
                 </Pressable>
 
-                {isActive && !isSvg && (
+                {isActive && !isReadOnlyPages && (
                   <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 4, marginTop: 2 }}>
                     <Pressable
                       disabled={busy || th.pageIndex === 0}

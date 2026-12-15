@@ -6,11 +6,16 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from functools import lru_cache
+import html as html_lib
+import io
 import json
 import math
 import os
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 from typing import Any
@@ -116,6 +121,523 @@ def hex_to_rgb_tuple(hex_color: str | None) -> tuple[float, float, float]:
         return (0.07, 0.07, 0.07)
 
 
+_DOC_BASE_CSS = """
+body {
+  font-family: sans-serif;
+  font-size: 10.5pt;
+  line-height: 1.5;
+  color: #1f2937;
+  margin: 0;
+}
+h1 { font-size: 20pt; font-weight: bold; color: #111827; margin: 0 0 8pt 0; line-height: 1.2; }
+h2 { font-size: 14pt; font-weight: bold; color: #111827; margin: 16pt 0 6pt 0; border-bottom: 0.75pt solid #e5e7eb; padding-bottom: 3pt; }
+h3 { font-size: 11.5pt; font-weight: bold; color: #1f2937; margin: 12pt 0 4pt 0; }
+h4 { font-size: 10.5pt; font-weight: bold; color: #374151; margin: 10pt 0 3pt 0; }
+p { margin: 0 0 8pt 0; }
+ul, ol { margin: 4pt 0 8pt 0; padding-left: 18pt; }
+li { margin: 2pt 0; }
+blockquote {
+  margin: 8pt 0;
+  padding: 6pt 10pt;
+  border-left: 3pt solid #2563eb;
+  background-color: #f8fafc;
+  color: #334155;
+}
+code {
+  font-family: monospace;
+  font-size: 9pt;
+  background-color: #f1f5f9;
+  padding: 1pt 3pt;
+  color: #0f172a;
+}
+pre {
+  font-family: monospace;
+  font-size: 8.5pt;
+  background-color: #f8fafc;
+  border: 0.75pt solid #e2e8f0;
+  padding: 8pt 10pt;
+  margin: 8pt 0;
+  white-space: pre-wrap;
+  color: #0f172a;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10pt 0;
+  font-size: 9.5pt;
+}
+th {
+  background-color: #f1f5f9;
+  color: #0f172a;
+  font-weight: bold;
+  text-align: left;
+  padding: 5pt 7pt;
+  border: 0.75pt solid #cbd5e1;
+}
+td {
+  padding: 5pt 7pt;
+  border: 0.75pt solid #e2e8f0;
+  vertical-align: top;
+}
+hr {
+  border: none;
+  border-top: 0.75pt solid #cbd5e1;
+  margin: 12pt 0;
+}
+a { color: #2563eb; text-decoration: none; }
+.meta-line { color: #64748b; font-size: 9.5pt; margin: 0 0 10pt 0; }
+.abstract-box {
+  background-color: #f8fafc;
+  border: 0.75pt solid #e2e8f0;
+  padding: 8pt 12pt;
+  margin: 10pt 0 14pt 0;
+  font-size: 9.8pt;
+}
+.math-block {
+  font-family: serif;
+  font-style: italic;
+  text-align: center;
+  margin: 10pt 0;
+  padding: 6pt 10pt;
+  background-color: #f8fafc;
+  font-size: 10.5pt;
+}
+"""
+
+
+def _render_html_to_pdf_bytes(
+    html_text: str,
+    base_dir: Path | None = None,
+    user_css: str | None = None,
+    page_w: float = 595.0,
+    page_h: float = 842.0,
+    margin: float = 42.0,
+) -> bytes:
+    """Render HTML + CSS into a crisp multi-page vector PDF using PyMuPDF Story."""
+    archive = None
+    if base_dir is not None and base_dir.exists():
+        try:
+            archive = pymupdf.Archive(str(base_dir))
+        except Exception:
+            archive = None
+
+    kwargs: dict[str, Any] = {"html": html_text}
+    if user_css:
+        kwargs["user_css"] = user_css
+    if archive is not None:
+        kwargs["archive"] = archive
+
+    story = pymupdf.Story(**kwargs)
+    buf = io.BytesIO()
+    writer = pymupdf.DocumentWriter(buf)
+    mediabox = pymupdf.Rect(0, 0, page_w, page_h)
+    where = pymupdf.Rect(margin, margin, page_w - margin, page_h - margin)
+
+    more = 1
+    pages = 0
+    while more and pages < 60:
+        dev = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+        pages += 1
+    writer.close()
+    return buf.getvalue()
+
+
+def _md_inline(text: str) -> str:
+    """Format inline Markdown syntax (code, bold, italic, links, images) safely."""
+    code_spans: list[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        code_spans.append(f"<code>{html_lib.escape(m.group(1))}</code>")
+        return f"\x00CODE{len(code_spans) - 1}\x00"
+
+    s = re.sub(r"`([^`]+)`", _stash_code, text)
+    s = html_lib.escape(s)
+    # Images ![alt](src)
+    s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", r'<img src="\2" alt="\1" style="max-width:100%;" />', s)
+    # Links [text](url)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', s)
+    # Bold + italic
+    s = re.sub(r"\*\*\*([^*]+)\*\*\*", r"<strong><em>\1</em></strong>", s)
+    # Bold
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"__([^_]+)__", r"<strong>\1</strong>", s)
+    # Italic
+    s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", s)
+    s = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"<em>\1</em>", s)
+    # Strikethrough
+    s = re.sub(r"~~([^~]+)~~", r"<s>\1</s>", s)
+    for idx, snippet in enumerate(code_spans):
+        s = s.replace(f"\x00CODE{idx}\x00", snippet)
+    return s
+
+
+def _markdown_to_html(md_text: str) -> str:
+    """Pure-Python Markdown -> clean HTML document converter (zero external deps)."""
+    lines = md_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+
+    # Optional YAML frontmatter
+    if len(lines) >= 3 and lines[0].strip() == "---":
+        fm_end = -1
+        for k in range(1, min(len(lines), 40)):
+            if lines[k].strip() in ("---", "..."):
+                fm_end = k
+                break
+        if fm_end > 0:
+            meta: dict[str, str] = {}
+            for line in lines[1:fm_end]:
+                if ":" in line:
+                    mk, mv = line.split(":", 1)
+                    meta[mk.strip().lower()] = mv.strip().strip('"').strip("'")
+            if meta.get("title"):
+                out.append(f"<h1>{html_lib.escape(meta['title'])}</h1>")
+            meta_bits = [meta[k] for k in ("author", "date", "subtitle") if meta.get(k)]
+            if meta_bits:
+                out.append(f'<p class="meta-line">{html_lib.escape(" · ".join(meta_bits))}</p>')
+            i = fm_end + 1
+
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if not stripped:
+            i += 1
+            continue
+
+        # Fenced code block
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            code_lines: list[str] = []
+            i += 1
+            while i < n and not lines[i].strip().startswith(fence):
+                code_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            out.append(f"<pre>{html_lib.escape(chr(10).join(code_lines))}</pre>")
+            continue
+
+        # Horizontal rule
+        if re.match(r"^(\*\s*\*\s*\*|-\s*-\s*-|_\s*_\s*_)\s*$", stripped):
+            out.append("<hr />")
+            i += 1
+            continue
+
+        # ATX Heading
+        hm = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", stripped)
+        if hm:
+            lvl = min(6, len(hm.group(1)))
+            out.append(f"<h{lvl}>{_md_inline(hm.group(2))}</h{lvl}>")
+            i += 1
+            continue
+
+        # Pipe table (header row + separator row)
+        if "|" in stripped and i + 1 < n and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i + 1]):
+            def _split_row(row_str: str) -> list[str]:
+                r = row_str.strip()
+                if r.startswith("|"):
+                    r = r[1:]
+                if r.endswith("|"):
+                    r = r[:-1]
+                return [c.strip() for c in r.split("|")]
+
+            headers = _split_row(stripped)
+            i += 2
+            body_rows: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                body_rows.append(_split_row(lines[i]))
+                i += 1
+            tbl = ["<table><thead><tr>"]
+            for h in headers:
+                tbl.append(f"<th>{_md_inline(h)}</th>")
+            tbl.append("</tr></thead><tbody>")
+            for r in body_rows:
+                tbl.append("<tr>")
+                for cell in r:
+                    tbl.append(f"<td>{_md_inline(cell)}</td>")
+                tbl.append("</tr>")
+            tbl.append("</tbody></table>")
+            out.append("".join(tbl))
+            continue
+
+        # Blockquote
+        if stripped.startswith(">"):
+            q_lines: list[str] = []
+            while i < n and lines[i].strip().startswith(">"):
+                q_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                i += 1
+            out.append(f"<blockquote><p>{_md_inline(' '.join(q_lines))}</p></blockquote>")
+            continue
+
+        # Unordered list
+        if re.match(r"^[-*+]\s+", stripped):
+            items: list[str] = []
+            while i < n and re.match(r"^\s*[-*+]\s+", lines[i]):
+                item_txt = re.sub(r"^\s*[-*+]\s+", "", lines[i])
+                items.append(f"<li>{_md_inline(item_txt)}</li>")
+                i += 1
+            out.append(f"<ul>{''.join(items)}</ul>")
+            continue
+
+        # Ordered list
+        if re.match(r"^\d+\.\s+", stripped):
+            items = []
+            while i < n and re.match(r"^\s*\d+\.\s+", lines[i]):
+                item_txt = re.sub(r"^\s*\d+\.\s+", "", lines[i])
+                items.append(f"<li>{_md_inline(item_txt)}</li>")
+                i += 1
+            out.append(f"<ol>{''.join(items)}</ol>")
+            continue
+
+        # Paragraph
+        p_lines: list[str] = [stripped]
+        i += 1
+        while i < n:
+            nxt = lines[i].strip()
+            if (
+                not nxt
+                or nxt.startswith("#")
+                or nxt.startswith("```")
+                or nxt.startswith("~~~")
+                or nxt.startswith(">")
+                or re.match(r"^[-*+]\s+", nxt)
+                or re.match(r"^\d+\.\s+", nxt)
+                or re.match(r"^(\*\s*\*\s*\*|-\s*-\s*-|_\s*_\s*_)\s*$", nxt)
+            ):
+                break
+            p_lines.append(nxt)
+            i += 1
+        out.append(f"<p>{_md_inline(' '.join(p_lines))}</p>")
+
+    return f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{''.join(out)}</body></html>"
+
+
+_TEX_SYMBOLS = {
+    r"\alpha": "α", r"\beta": "β", r"\gamma": "γ", r"\delta": "δ", r"\epsilon": "ε",
+    r"\varepsilon": "ε", r"\zeta": "ζ", r"\eta": "η", r"\theta": "θ", r"\lambda": "λ",
+    r"\mu": "μ", r"\nu": "ν", r"\pi": "π", r"\rho": "ρ", r"\sigma": "σ", r"\tau": "τ",
+    r"\phi": "φ", r"\varphi": "φ", r"\chi": "χ", r"\psi": "ψ", r"\omega": "ω",
+    r"\Gamma": "Γ", r"\Delta": "Δ", r"\Theta": "Θ", r"\Lambda": "Λ", r"\Sigma": "Σ",
+    r"\Phi": "Φ", r"\Psi": "Ψ", r"\Omega": "Ω",
+    r"\times": "×", r"\cdot": "·", r"\pm": "±", r"\mp": "∓", r"\leq": "≤", r"\le": "≤",
+    r"\geq": "≥", r"\ge": "≥", r"\neq": "≠", r"\approx": "≈", r"\sim": "∼", r"\equiv": "≡",
+    r"\infty": "∞", r"\partial": "∂", r"\nabla": "∇", r"\sum": "∑", r"\prod": "∏",
+    r"\int": "∫", r"\rightarrow": "→", r"\to": "→", r"\leftarrow": "←", r"\Rightarrow": "⇒",
+    r"\leftrightarrow": "↔", r"\in": "∈", r"\notin": "∉", r"\subset": "⊂", r"\subseteq": "⊆",
+    r"\forall": "∀", r"\exists": "∃", r"\ldots": "…", r"\dots": "…", r"\cdots": "⋯",
+    r"\deg": "°", r"\prime": "′", r"\textdegree": "°", r"\%": "%", r"\_": "_", r"\&": "&",
+    r"\$": "$", r"\#": "#", r"---": "—", r"--": "–",
+    r"\LaTeX": "LaTeX", r"\TeX": "TeX",
+}
+
+
+def _tex_clean_inline(text: str) -> str:
+    """Convert common inline LaTeX commands and math notation into readable HTML."""
+    s = text.replace("~", " ")
+    # Replace \text{...} / \mathrm{...} inside math
+    s = re.sub(r"\\(?:text|mathrm|operatorname)\{([^{}]+)\}", lambda m: m.group(1), s)
+    # Replace \frac{a}{b} (allowing nested braces like W_{page}) -> (a / b)
+    _brace_arg = r"\{((?:[^{}]|\{[^{}]*\})+)\}"
+    for _ in range(3):
+        nxt = re.sub(r"\\frac" + _brace_arg + _brace_arg, lambda m: f"({m.group(1)} / {m.group(2)})", s)
+        if nxt == s:
+            break
+        s = nxt
+    # Replace \sqrt{x} -> √(x)
+    s = re.sub(r"\\sqrt" + _brace_arg, lambda m: f"√({m.group(1)})", s)
+    # Replace \cite{...} / \ref{...}
+    s = re.sub(r"\\cite[a-zA-Z]*\{([^{}]+)\}", lambda m: f"[{m.group(1)}]", s)
+    s = re.sub(r"\\ref\{([^{}]+)\}", lambda m: f"[{m.group(1)}]", s)
+    s = re.sub(r"\\label\{[^{}]+\}", "", s)
+    s = re.sub(r"\\footnote\{([^{}]+)\}", lambda m: f" ({m.group(1)})", s)
+    # Replace symbols before escaping
+    for cmd, sym in _TEX_SYMBOLS.items():
+        if cmd.startswith("\\") and cmd[1:].isalpha():
+            s = re.sub(re.escape(cmd) + r"(?![a-zA-Z])", lambda _m, rep=sym: rep, s)
+        else:
+            s = s.replace(cmd, sym)
+
+    # Stash formatting commands before HTML escaping
+    s = re.sub(r"\\textbf\{([^{}]+)\}", lambda m: f"\x01B\x02{m.group(1)}\x01/B\x02", s)
+    s = re.sub(r"\\(?:textit|emph)\{([^{}]+)\}", lambda m: f"\x01I\x02{m.group(1)}\x01/I\x02", s)
+    s = re.sub(r"\\texttt\{([^{}]+)\}", lambda m: f"\x01C\x02{m.group(1)}\x01/C\x02", s)
+    s = re.sub(r"\\underline\{([^{}]+)\}", lambda m: f"\x01U\x02{m.group(1)}\x01/U\x02", s)
+    s = re.sub(r"\\href\{([^{}]+)\}\{([^{}]+)\}", lambda m: m.group(2), s)
+    s = re.sub(r"\\url\{([^{}]+)\}", lambda m: f"\x01C\x02{m.group(1)}\x01/C\x02", s)
+    # Inline math $...$ -> italic
+    s = re.sub(r"\$([^$]+)\$", lambda m: f"\x01I\x02{m.group(1)}\x01/I\x02", s)
+    # Superscripts / subscripts (braced and single-character in math)
+    s = re.sub(r"\^\{([^{}]+)\}", lambda m: f"\x01SUP\x02{m.group(1)}\x01/SUP\x02", s)
+    s = re.sub(r"_\{([^{}]+)\}", lambda m: f"\x01SUB\x02{m.group(1)}\x01/SUB\x02", s)
+    s = re.sub(r"(?<=[A-Za-z0-9)])_([A-Za-z0-9])(?![A-Za-z0-9_])", lambda m: f"\x01SUB\x02{m.group(1)}\x01/SUB\x02", s)
+    s = re.sub(r"(?<=[A-Za-z0-9)])\^([A-Za-z0-9])(?![A-Za-z0-9_])", lambda m: f"\x01SUP\x02{m.group(1)}\x01/SUP\x02", s)
+    # Strip \left and \right delimiters cleanly
+    s = re.sub(r"\\(?:left|right)\s*([()\[\]|.])", lambda m: "" if m.group(1) == "." else m.group(1), s)
+    # Strip remaining simple TeX commands like \noindent, \centering, \small, \vspace{...}
+    s = re.sub(r"\\(?:vspace|hspace|vskip|hskip|setlength|renewcommand|newcommand)\*?\{[^{}]*\}(?:\{[^{}]*\})?", "", s)
+    s = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", "", s)
+    s = s.replace("{", "").replace("}", "")
+    s = html_lib.escape(s)
+    s = (
+        s.replace("\x01B\x02", "<strong>").replace("\x01/B\x02", "</strong>")
+        .replace("\x01I\x02", "<em>").replace("\x01/I\x02", "</em>")
+        .replace("\x01C\x02", "<code>").replace("\x01/C\x02", "</code>")
+        .replace("\x01U\x02", "<u>").replace("\x01/U\x02", "</u>")
+        .replace("\x01SUP\x02", "<sup>").replace("\x01/SUP\x02", "</sup>")
+        .replace("\x01SUB\x02", "<sub>").replace("\x01/SUB\x02", "</sub>")
+    )
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _latex_to_html(tex_text: str) -> str:
+    """Clean fallback LaTeX -> academic HTML converter when no TeX binary is installed."""
+    # Strip % comments (keeping escaped \%)
+    clean_lines = [re.sub(r"(?<!\\)%.*$", "", ln) for ln in tex_text.replace("\r\n", "\n").split("\n")]
+    full = "\n".join(clean_lines)
+
+    title_m = re.search(r"\\title(?:\[[^\]]*\])?\{([\s\S]*?)\}", full)
+    author_m = re.search(r"\\author(?:\[[^\]]*\])?\{([\s\S]*?)\}", full)
+    date_m = re.search(r"\\date(?:\[[^\]]*\])?\{([\s\S]*?)\}", full)
+
+    body_m = re.search(r"\\begin\{document\}([\s\S]*?)\\end\{document\}", full)
+    body = body_m.group(1) if body_m else full
+    body = re.sub(r"\\maketitle\b", "", body)
+
+    out: list[str] = []
+    if title_m:
+        out.append(f'<h1 style="text-align:center;font-family:serif;">{_tex_clean_inline(title_m.group(1))}</h1>')
+    if author_m:
+        author_txt = re.sub(r"\\and\b", " · ", author_m.group(1))
+        out.append(f'<p class="meta-line" style="text-align:center;">{_tex_clean_inline(author_txt)}</p>')
+    if date_m and date_m.group(1).strip() != r"\today":
+        out.append(f'<p class="meta-line" style="text-align:center;">{_tex_clean_inline(date_m.group(1))}</p>')
+
+    # Extract abstract
+    def _repl_abstract(m: re.Match[str]) -> str:
+        inner = _tex_clean_inline(m.group(1))
+        return f'\n\n__HTML_BLOCK__<div class="abstract-box"><strong>Abstract.</strong> {inner}</div>__END_BLOCK__\n\n'
+
+    body = re.sub(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}", _repl_abstract, body)
+
+    # Extract tabular environments
+    def _repl_tabular(m: re.Match[str]) -> str:
+        raw_tbl = m.group(1)
+        raw_tbl = re.sub(r"\\(?:toprule|midrule|bottomrule|hline|cline\{[^{}]*\})", "", raw_tbl)
+        rows = [r.strip() for r in re.split(r"\\\\", raw_tbl) if r.strip()]
+        if not rows:
+            return ""
+        html_rows: list[str] = ["<table>"]
+        for r_idx, r in enumerate(rows):
+            cells = [_tex_clean_inline(c) for c in r.split("&")]
+            tag = "th" if r_idx == 0 else "td"
+            html_rows.append("<tr>" + "".join(f"<{tag}>{c}</{tag}>" for c in cells) + "</tr>")
+        html_rows.append("</table>")
+        return f"\n\n__HTML_BLOCK__{''.join(html_rows)}__END_BLOCK__\n\n"
+
+    body = re.sub(r"\\begin\{tabular\}\{[^{}]*\}([\s\S]*?)\\end\{tabular\}", _repl_tabular, body)
+
+    # Extract figure/table captions and strip wrapper begin/end
+    body = re.sub(r"\\caption\{([\s\S]*?)\}", lambda m: f'\n\n__HTML_BLOCK__<p class="meta-line"><strong>Caption:</strong> {_tex_clean_inline(m.group(1))}</p>__END_BLOCK__\n\n', body)
+    body = re.sub(r"\\begin\{(?:table|figure)\*?\}(?:\[[^\]]*\])?", "", body)
+    body = re.sub(r"\\end\{(?:table|figure)\*?\}", "", body)
+
+    # Extract itemize / enumerate
+    def _repl_list(tag: str):
+        def _inner(m: re.Match[str]) -> str:
+            parts = re.split(r"\\item(?:\[[^\]]*\])?", m.group(1))
+            items = [f"<li>{_tex_clean_inline(p)}</li>" for p in parts[1:] if p.strip()]
+            return f"\n\n__HTML_BLOCK__<{tag}>{''.join(items)}</{tag}>__END_BLOCK__\n\n"
+        return _inner
+
+    body = re.sub(r"\\begin\{itemize\}([\s\S]*?)\\end\{itemize\}", _repl_list("ul"), body)
+    body = re.sub(r"\\begin\{enumerate\}([\s\S]*?)\\end\{enumerate\}", _repl_list("ol"), body)
+
+    # Display equations
+    def _repl_eq(m: re.Match[str]) -> str:
+        return f'\n\n__HTML_BLOCK__<div class="math-block">{_tex_clean_inline(m.group(1))}</div>__END_BLOCK__\n\n'
+
+    body = re.sub(r"\\begin\{(?:equation|align|gather)\*?\}([\s\S]*?)\\end\{(?:equation|align|gather)\*?\}", _repl_eq, body)
+    body = re.sub(r"\\\[([\s\S]*?)\\\]", _repl_eq, body)
+
+    # Sections
+    sec_num = [0, 0, 0]
+
+    def _repl_sec(m: re.Match[str]) -> str:
+        cmd, star, title = m.group(1), m.group(2), _tex_clean_inline(m.group(3))
+        if cmd == "section":
+            sec_num[0] += 1
+            sec_num[1] = 0
+            sec_num[2] = 0
+            prefix = "" if star else f"{sec_num[0]}. "
+            return f"\n\n__HTML_BLOCK__<h2>{prefix}{title}</h2>__END_BLOCK__\n\n"
+        if cmd == "subsection":
+            sec_num[1] += 1
+            sec_num[2] = 0
+            prefix = "" if star else f"{sec_num[0]}.{sec_num[1]} "
+            return f"\n\n__HTML_BLOCK__<h3>{prefix}{title}</h3>__END_BLOCK__\n\n"
+        sec_num[2] += 1
+        prefix = "" if star else f"{sec_num[0]}.{sec_num[1]}.{sec_num[2]} "
+        return f"\n\n__HTML_BLOCK__<h4>{prefix}{title}</h4>__END_BLOCK__\n\n"
+
+    body = re.sub(r"\\(section|subsection|subsubsection)(\*?)\{([^{}]+)\}", _repl_sec, body)
+
+    # Emit blocks & paragraphs
+    for chunk in re.split(r"\n\s*\n+", body):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if chunk.startswith("__HTML_BLOCK__") and chunk.endswith("__END_BLOCK__"):
+            out.append(chunk[len("__HTML_BLOCK__") : -len("__END_BLOCK__")])
+        else:
+            # Handle chunks that mix inline HTML blocks and text
+            parts = re.split(r"(__HTML_BLOCK__[\s\S]*?__END_BLOCK__)", chunk)
+            for p in parts:
+                p = p.strip()
+                if not p:
+                    continue
+                if p.startswith("__HTML_BLOCK__") and p.endswith("__END_BLOCK__"):
+                    out.append(p[len("__HTML_BLOCK__") : -len("__END_BLOCK__")])
+                else:
+                    cleaned = _tex_clean_inline(p)
+                    if cleaned:
+                        out.append(f"<p>{cleaned}</p>")
+
+    tex_css = _DOC_BASE_CSS + "\nbody { font-family: serif; font-size: 10.5pt; }\n"
+    return f"<!DOCTYPE html><html><head><meta charset='utf-8'><style>{tex_css}</style></head><body>{''.join(out)}</body></html>"
+
+
+def _latex_to_pdf_bytes(tex_path: Path) -> bytes:
+    """Compile a .tex file via tectonic/xelatex/pdflatex/lualatex if installed, else fallback to PyMuPDF Story."""
+    for engine in ("tectonic", "xelatex", "pdflatex", "lualatex"):
+        bin_path = shutil.which(engine)
+        if not bin_path:
+            continue
+        try:
+            with tempfile.TemporaryDirectory(prefix="vector_studio_tex_") as tmpdir:
+                env = os.environ.copy()
+                prev_tex = env.get("TEXINPUTS", "")
+                env["TEXINPUTS"] = f"{str(tex_path.parent)}{os.pathsep}{prev_tex}"
+                if engine == "tectonic":
+                    cmd = [bin_path, "--outdir", tmpdir, str(tex_path)]
+                else:
+                    cmd = [bin_path, "-interaction=nonstopmode", "-halt-on-error", f"-output-directory={tmpdir}", str(tex_path)]
+                proc = subprocess.run(cmd, cwd=str(tex_path.parent), env=env, capture_output=True, timeout=25)
+                out_pdf = Path(tmpdir) / f"{tex_path.stem}.pdf"
+                if proc.returncode == 0 and out_pdf.exists() and out_pdf.stat().st_size > 100:
+                    return out_pdf.read_bytes()
+        except Exception:
+            continue
+
+    tex_text = tex_path.read_text(encoding="utf-8", errors="replace")
+    html_str = _latex_to_html(tex_text)
+    return _render_html_to_pdf_bytes(html_str, base_dir=tex_path.parent)
+
+
 def open_as_pdf(file_path: str) -> pymupdf.Document:
     p = Path(file_path)
     ext = p.suffix.lower()
@@ -123,6 +645,20 @@ def open_as_pdf(file_path: str) -> pymupdf.Document:
         raw_doc = pymupdf.open(file_path)
         pdf_bytes = raw_doc.convert_to_pdf()
         raw_doc.close()
+        return pymupdf.open("pdf", pdf_bytes)
+    if ext in (".html", ".htm"):
+        html_text = p.read_text(encoding="utf-8", errors="replace")
+        has_own_style = bool(re.search(r"<style\b", html_text, re.IGNORECASE))
+        css = "body { font-family: sans-serif; margin: 0; }" if has_own_style else _DOC_BASE_CSS
+        pdf_bytes = _render_html_to_pdf_bytes(html_text, base_dir=p.parent, user_css=css)
+        return pymupdf.open("pdf", pdf_bytes)
+    if ext in (".md", ".markdown"):
+        md_text = p.read_text(encoding="utf-8", errors="replace")
+        html_text = _markdown_to_html(md_text)
+        pdf_bytes = _render_html_to_pdf_bytes(html_text, base_dir=p.parent, user_css=_DOC_BASE_CSS)
+        return pymupdf.open("pdf", pdf_bytes)
+    if ext == ".tex":
+        pdf_bytes = _latex_to_pdf_bytes(p)
         return pymupdf.open("pdf", pdf_bytes)
     # Read into memory so cached documents never hold OS file locks (critical on Windows when scripts re-render PDFs!)
     if p.stat().st_size <= 100 * 1024 * 1024:

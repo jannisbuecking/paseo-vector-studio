@@ -46,6 +46,15 @@ const SOURCE_EXTS = new Set([
   ".svg",
 ]);
 
+const SUPPORTED_EXT_MAP: Record<string, FigureEntry["ext"]> = {
+  ".pdf": "pdf",
+  ".svg": "svg",
+  ".html": "html",
+  ".htm": "html",
+  ".md": "md",
+  ".tex": "tex",
+};
+
 export async function listWorkspaceFigures(root: string, query?: string): Promise<{ figures: FigureEntry[]; total: number }> {
   const results: FigureEntry[] = [];
   const q = query?.trim().toLowerCase() ?? "";
@@ -63,7 +72,8 @@ export async function listWorkspaceFigures(root: string, query?: string): Promis
         const lower = ent.name.toLowerCase();
         if (lower.endsWith(".orig.pdf")) continue;
         const ext = extname(lower);
-        if (ext !== ".pdf" && ext !== ".svg") continue;
+        const mappedExt = SUPPORTED_EXT_MAP[ext];
+        if (!mappedExt) continue;
         const rel = relative(root, full).split(sep).join("/");
         if (q && !rel.toLowerCase().includes(q)) continue;
         const st = await stat(full).catch(() => null);
@@ -73,7 +83,7 @@ export async function listWorkspaceFigures(root: string, query?: string): Promis
           path: rel,
           name: ent.name,
           folder,
-          ext: ext === ".svg" ? "svg" : "pdf",
+          ext: mappedExt,
           sizeBytes: st.size,
           mtimeMs: st.mtimeMs,
           hasEdits: existsSync(sidecarPathFor(full)),
@@ -198,13 +208,23 @@ export async function revertFigureBackup(absPath: string): Promise<boolean> {
 
 export async function findLikelySourceScripts(root: string, relFigurePath: string, searchTerms: string[]): Promise<SourceMatch[]> {
   const base = basename(relFigurePath);
-  const stem = base.replace(/\.(pdf|svg)$/i, "");
+  const stem = base.replace(/\.(pdf|svg|html|htm|md|tex)$/i, "");
   const cleanTerms = searchTerms
     .map((t) => t.trim())
     .filter((t) => t.length >= 4 && t.length <= 80)
     .slice(0, 8);
 
   const matches: SourceMatch[] = [];
+  const normRelTarget = relFigurePath.split("\\").join("/");
+  const isDirectTextSource = /\.(html|htm|md|tex|svg)$/i.test(normRelTarget);
+  if (isDirectTextSource) {
+    matches.push({
+      path: normRelTarget,
+      score: 200,
+      reasons: ["opened source file directly"],
+      sampleLines: [],
+    });
+  }
   let filesScanned = 0;
 
   async function walk(dir: string, depth: number): Promise<void> {
@@ -251,8 +271,10 @@ export async function findLikelySourceScripts(root: string, relFigurePath: strin
         }
 
         if (score > 0) {
+          const relMatch = relative(root, full).split(sep).join("/");
+          if (isDirectTextSource && relMatch === normRelTarget) continue;
           matches.push({
-            path: relative(root, full).split(sep).join("/"),
+            path: relMatch,
             score,
             reasons: reasons.slice(0, 4),
             sampleLines,

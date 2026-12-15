@@ -69,7 +69,7 @@ export function createFiguresWorkspacePanel() {
             </Pressable>
           </View>
           <TextInput
-            placeholder="Filter figures by name or folder…"
+            placeholder="Filter files by name or folder…"
             placeholderTextColor={theme.colors.foregroundMuted}
             value={query}
             onChangeText={setQuery}
@@ -93,7 +93,7 @@ export function createFiguresWorkspacePanel() {
         ) : figures.length === 0 ? (
           <View style={{ padding: 20 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-              No PDF or SVG figures found in this workspace.
+              No supported files (PDF, SVG, HTML, Markdown, LaTeX) found in this workspace.
             </Text>
           </View>
         ) : (
