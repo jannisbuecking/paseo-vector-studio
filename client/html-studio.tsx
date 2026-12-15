@@ -1920,7 +1920,7 @@ export function HtmlStudioView({
         <Modal.Content>
         <View style={{ gap: 8 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>
-            • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Browse Mode:</Text> Full live browser preview — click tabs, search genes, toggle dark/light mode, and explore charts normally.{"\n"}
+            • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Browse Mode:</Text> Full live browser preview — click tabs, use search bars, toggle themes, and explore interactive widgets normally.{"\n"}
             • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Edit Mode:</Text> Click any live DOM element in your current view to inspect its CSS selector, double-click text to edit inline, drag to nudge its offset, or change size/color/visibility.{"\n"}
             • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Comment Mode:</Text> Click anywhere on the page to drop numbered amber pins anchored to the exact DOM element.{"\n"}
             • <Text style={{ fontWeight: "700", color: theme.colors.foreground }}>Sync to Agent:</Text> Sends exact CSS selectors, element text, active tab context, and all edits/comments straight to your Paseo agent.

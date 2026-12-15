@@ -2500,11 +2500,11 @@ def handle_page_op(req: dict[str, Any]) -> dict[str, Any]:
             pg.set_rotation((pg.rotation - 90) % 360)
             new_idx = pidx
         elif action == "duplicate":
-            dst_doc.fullcopy_page(pidx, pidx + 1)
+            dst_doc.fullcopy_page(pidx, -1 if pidx + 1 >= total else pidx + 1)
             new_idx = pidx + 1
         elif action == "insert_blank":
             pr = dst_doc[pidx].rect
-            dst_doc.new_page(pno=pidx + 1, width=pr.width, height=pr.height)
+            dst_doc.new_page(pno=-1 if pidx + 1 >= total else pidx + 1, width=pr.width, height=pr.height)
             new_idx = pidx + 1
         elif action == "delete":
             if total <= 1:
