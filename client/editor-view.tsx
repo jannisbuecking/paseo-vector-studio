@@ -247,6 +247,24 @@ function ToolbarIconBtn({
   );
 }
 
+function computeAutoTextareaHeight(
+  text: string,
+  containerWidth: number,
+  fontSize = 13,
+  minHeight = 40,
+  maxHeight = 240,
+): number {
+  const innerWidth = Math.max(120, containerWidth - 38);
+  const charsPerLine = Math.max(16, Math.floor(innerWidth / (fontSize * 0.56)));
+  const rawLines = (text || "").split(/\r?\n/);
+  let visualLines = 0;
+  for (const line of rawLines) {
+    visualLines += Math.max(1, Math.ceil(line.length / charsPerLine));
+  }
+  const lineHeight = Math.round(fontSize * 1.48);
+  return Math.max(minHeight, Math.min(maxHeight, visualLines * lineHeight + 18));
+}
+
 export function FigureEditorView(props: FigureEditorViewProps) {
   const lower = props.path.toLowerCase();
   if (Platform.OS === "web" && (lower.endsWith(".html") || lower.endsWith(".htm"))) {
@@ -2428,8 +2446,16 @@ function VectorDocumentEditorView({
                               borderRadius: 6,
                               paddingHorizontal: 8,
                               paddingVertical: 6,
-                              minHeight: 34,
+                              height: computeAutoTextareaHeight(
+                                selectedTextOp?.kind === "edit_text" ? selectedTextOp.newText : selectedText.text,
+                                isWide ? sidebarWidth : winWidth - 32,
+                                13,
+                                40,
+                                240,
+                              ),
+                              lineHeight: 19,
                               fontSize: 13,
+                              textAlignVertical: "top",
                             }}
                           />
                         </View>
@@ -2725,8 +2751,10 @@ function VectorDocumentEditorView({
                         borderRadius: 6,
                         paddingHorizontal: 8,
                         paddingVertical: 6,
-                        minHeight: 34,
+                        height: computeAutoTextareaHeight(selectedAddedOp.text, isWide ? sidebarWidth : winWidth - 32, 13, 40, 240),
+                        lineHeight: 19,
                         fontSize: 13,
+                        textAlignVertical: "top",
                       }}
                     />
                     <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
@@ -2927,8 +2955,10 @@ function VectorDocumentEditorView({
                         borderRadius: 6,
                         paddingHorizontal: 8,
                         paddingVertical: 6,
-                        minHeight: 72,
+                        height: computeAutoTextareaHeight(selectedCommentOp.text, isWide ? sidebarWidth : winWidth - 32, 12, 76, 220),
+                        lineHeight: 18,
                         fontSize: 12,
+                        textAlignVertical: "top",
                       }}
                     />
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>

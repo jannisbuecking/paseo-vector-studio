@@ -467,6 +467,24 @@ function restoreElementSnapshot(el: DomElLike, snap: HtmlElementSnapshot): void 
   el.style.transition = snap.transition;
 }
 
+function computeAutoTextareaHeight(
+  text: string,
+  containerWidth: number,
+  fontSize = 12,
+  minHeight = 40,
+  maxHeight = 240,
+): number {
+  const innerWidth = Math.max(120, containerWidth - 38);
+  const charsPerLine = Math.max(16, Math.floor(innerWidth / (fontSize * 0.56)));
+  const rawLines = (text || "").split(/\r?\n/);
+  let visualLines = 0;
+  for (const line of rawLines) {
+    visualLines += Math.max(1, Math.ceil(line.length / charsPerLine));
+  }
+  const lineHeight = Math.round(fontSize * 1.48);
+  return Math.max(minHeight, Math.min(maxHeight, visualLines * lineHeight + 18));
+}
+
 export function HtmlStudioView({
   workspaceId,
   path,
@@ -576,9 +594,31 @@ export function HtmlStudioView({
   const htmlQuery = useQuery({
     queryKey: ["fig-editor.html", workspaceId, path, revision ?? 0, reloadNonce],
     queryFn: () => readHtml({ workspaceId, path }),
-    staleTime: 2_000,
+    staleTime: 1_000,
+    refetchOnWindowFocus: true,
     retry: 1,
   });
+
+  // When the HTML file changes on disk (e.g. after your agent applies synced edits) or switches file,
+  // clear stale in-memory DOM edits & comment pins so Sync to Agent resets cleanly to 0.
+  const loadedFileRef = useRef<{ path: string; mtimeMs: number } | null>(null);
+  const currentMtimeMs = htmlQuery.data?.mtimeMs ?? null;
+  useEffect(() => {
+    if (currentMtimeMs === null) return;
+    const prev = loadedFileRef.current;
+    if (prev && (prev.path !== path || prev.mtimeMs !== currentMtimeMs)) {
+      const hadChanges = changesRef.current.length > 0;
+      setHistory({ past: [], present: [], future: [] });
+      setSelectedDom(null);
+      setSelectedCommentId(null);
+      setExtraNote("");
+      setSyncOpen(false);
+      if (prev.path === path && hadChanges) {
+        toast.show("HTML updated on disk — cleared previous edits.", { variant: "info" });
+      }
+    }
+    loadedFileRef.current = { path, mtimeMs: currentMtimeMs };
+  }, [path, currentMtimeMs, toast]);
 
   // Update tab dirty indicator
   useEffect(() => {
@@ -1482,7 +1522,13 @@ export function HtmlStudioView({
               </Pressable>
               <Pressable
                 style={[pill(false), { paddingHorizontal: 7 }]}
-                onPress={() => setReloadNonce((n) => n + 1)}
+                onPress={() => {
+                  setHistory({ past: [], present: [], future: [] });
+                  setSelectedDom(null);
+                  setSelectedCommentId(null);
+                  setExtraNote("");
+                  setReloadNonce((n) => n + 1);
+                }}
               >
                 <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
               </Pressable>
@@ -1617,7 +1663,8 @@ export function HtmlStudioView({
                       borderColor: "#f59e0b",
                       borderRadius: 6,
                       padding: 8,
-                      minHeight: 72,
+                      height: computeAutoTextareaHeight(selectedComment.text, effectiveSidebarWidth, 12, 76, 220),
+                      lineHeight: 18,
                       fontSize: 12,
                       textAlignVertical: "top",
                     }}
@@ -1655,9 +1702,17 @@ export function HtmlStudioView({
                           borderWidth: 1,
                           borderColor: theme.colors.border,
                           borderRadius: 6,
-                          padding: 6,
-                          minHeight: 36,
+                          padding: 8,
+                          height: computeAutoTextareaHeight(
+                            selectedDomEdit?.newText ?? selectedDom.text,
+                            effectiveSidebarWidth,
+                            12,
+                            40,
+                            240,
+                          ),
+                          lineHeight: 18,
                           fontSize: 12,
+                          textAlignVertical: "top",
                         }}
                       />
                     </View>
