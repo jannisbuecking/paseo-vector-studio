@@ -12,7 +12,6 @@ import io
 import json
 import math
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -29,8 +28,6 @@ _MAX_CACHED_FONT_PAGES = 12
 _DOC_CACHE: OrderedDict[tuple[str, int, int], pymupdf.Document] = OrderedDict()
 _FONT_CACHE: OrderedDict[tuple[str, int, int, int], list[tuple[str, pymupdf.Font]]] = OrderedDict()
 _TEXT_CACHE: OrderedDict[tuple[str, int, int, int], list[dict[str, Any]]] = OrderedDict()
-_CHROMIUM_BIN_CHECKED = False
-_CHROMIUM_BIN_PATH: str | None = None
 
 
 def _file_cache_key(file_path: str) -> tuple[str, int, int]:
@@ -668,58 +665,6 @@ def _latex_to_pdf_bytes(tex_path: Path) -> bytes:
     return _render_html_to_pdf_bytes(html_str, base_dir=tex_path.parent)
 
 
-def _find_working_chromium() -> str | None:
-    """Locate a working Chromium/Chrome/Edge/Brave binary across macOS, Linux, and Windows (cached)."""
-    global _CHROMIUM_BIN_CHECKED, _CHROMIUM_BIN_PATH
-    if _CHROMIUM_BIN_CHECKED:
-        return _CHROMIUM_BIN_PATH
-    _CHROMIUM_BIN_CHECKED = True
-
-    candidates: list[str] = []
-    sys_name = platform.system().lower()
-    if sys_name == "darwin":
-        candidates.extend([
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ])
-    elif sys_name == "windows":
-        for env_k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-            base = os.environ.get(env_k, "")
-            if base:
-                candidates.extend([
-                    os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
-                    os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
-                    os.path.join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-                ])
-    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "msedge", "brave-browser"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(found)
-    # Also check Playwright's cached browser if present
-    pw_root = Path.home() / ".cache" / "ms-playwright"
-    if pw_root.exists():
-        for exe_name in ("chrome", "chrome-headless-shell"):
-            for p in sorted(pw_root.glob(f"chromium*/**/{exe_name}"), reverse=True):
-                if p.is_file() and os.access(str(p), os.X_OK):
-                    candidates.append(str(p))
-
-    seen: set[str] = set()
-    for cand in candidates:
-        if not cand or cand in seen or not os.path.exists(cand):
-            continue
-        seen.add(cand)
-        try:
-            proc = subprocess.run([cand, "--version"], capture_output=True, timeout=4)
-            if proc.returncode == 0:
-                _CHROMIUM_BIN_PATH = cand
-                return cand
-        except Exception:
-            continue
-    return None
-
-
 def _sanitize_html_for_story(html_text: str) -> str:
     """Make modern web-app HTML/CSS safe for MuPDF Story (strip <script>, resolve CSS vars, drop calc())."""
     # Strip <script> blocks (can be 500KB+ in single-file apps and Story doesn't run JS)
@@ -760,34 +705,7 @@ def _sanitize_html_for_story(html_text: str) -> str:
 
 
 def _html_to_pdf_bytes(html_path: Path) -> bytes:
-    """Render HTML/CSS (including JS apps) via headless Chrome/Edge if available, else CSS-sanitized PyMuPDF Story."""
-    chrome_bin = _find_working_chromium()
-    if chrome_bin:
-        try:
-            with tempfile.TemporaryDirectory(prefix="vector_studio_html_") as tmpdir:
-                out_pdf = Path(tmpdir) / "rendered.pdf"
-                file_url = html_path.resolve().as_uri()
-                cmd = [
-                    chrome_bin,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-pdf-header-footer",
-                    "--virtual-time-budget=3000",
-                    f"--print-to-pdf={out_pdf}",
-                    file_url,
-                ]
-                if platform.system().lower() == "linux":
-                    cmd.insert(2, "--no-sandbox")
-                proc = subprocess.run(cmd, capture_output=True, timeout=25)
-                if proc.returncode != 0 or not out_pdf.exists():
-                    # Retry with legacy --headless flag for chrome-headless-shell
-                    cmd[1] = "--headless"
-                    proc = subprocess.run(cmd, capture_output=True, timeout=25)
-                if proc.returncode == 0 and out_pdf.exists() and out_pdf.stat().st_size > 200:
-                    return out_pdf.read_bytes()
-        except Exception:
-            pass
-
+    """Render HTML/CSS via CSS-sanitized PyMuPDF Story (no external browser binary required)."""
     raw_html = html_path.read_text(encoding="utf-8", errors="replace")
     has_own_style = bool(re.search(r"<style\b", raw_html, re.IGNORECASE))
     sanitized = _sanitize_html_for_story(raw_html)

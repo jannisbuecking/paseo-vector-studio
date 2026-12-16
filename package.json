@@ -1,7 +1,7 @@
 {
   "name": "paseo-vector-studio",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Visual PDF, SVG, HTML, Markdown & LaTeX editor for Paseo with live browser HTML mode, smart snap guides, comment pins, page management, instant vector saving, and 1-click Sync to Agent.",
   "license": "MIT",
   "files": [
@@ -19,12 +19,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
-    "@types/node": "~22.20.5"
-  },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",
     "@tanstack/react-query": "^5.90.11",
+    "@types/node": "~22.20.5",
     "@types/react": "~19.2.0",
     "react": "19.1.0",
     "react-native": "0.81.5",
